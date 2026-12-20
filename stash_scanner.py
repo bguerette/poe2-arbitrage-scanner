@@ -32,6 +32,8 @@ problems into human-readable notes instead.
 from __future__ import annotations
 
 import difflib
+import json
+import time
 import os
 import re
 import shutil
@@ -106,6 +108,7 @@ class ScanHit:
     confidence: float
     method: str  # "icon" or "ocr-text"
     box: Optional[tuple] = None  # (x, y, w, h) in full-resolution pixels
+    uncertain: bool = False      # ambiguous match - the UI asks the user to confirm it
 
 
 # --------------------------------------------------------------------------- #
@@ -199,13 +202,277 @@ def _ocr_stack_count(crop: Image.Image) -> Optional[int]:
 # Scanner
 # --------------------------------------------------------------------------- #
 
+def _read_qty_for_box(img: Image.Image, box: Tuple[int, int, int, int]) -> Optional[int]:
+    """OCR the stack count in the top part of an icon box (x, y, w, h)."""
+    if not HAS_TESS:
+        return None
+    try:
+        W, H = img.size
+        bx0, by0, w_, h_ = box
+        cx0 = max(0, int(bx0 - 0.05 * w_))
+        cy0 = max(0, int(by0 - 0.05 * h_))
+        cx1 = min(W, int(bx0 + w_ + 0.05 * w_))
+        cy1 = min(H, int(by0 + 0.5 * h_))
+        if cx1 > cx0 and cy1 > cy0:
+            return _ocr_stack_count(img.crop((cx0, cy0, cx1, cy1)))
+    except Exception:
+        return None
+    return None
+
+
+# --- automatic recognition from downloaded poe.ninja icons ------------------ #
+AUTO_THRESHOLD = 0.80          # masked TM_CCOEFF_NORMED score needed to accept an icon
+AUTO_CONFIDENT = 0.86          # below this an accepted icon is flagged "please confirm"
+AUTO_AMBIGUOUS_MARGIN = 0.03   # another currency within this score of the winner -> ambiguous
+PROFILE_VERIFY = 0.82          # score needed to re-confirm a saved slot from the screen profile
+AUTO_CANDIDATE = 0.70          # masked score for a location to enter the per-slot decision
+AUTO_SLOT_ACCEPT = 0.80        # composited (per-slot) score needed to accept the winner
+AUTO_PEAKS = 4                 # candidate locations examined per currency
+AUTO_MIN_SIZE = 20             # icon edge length range searched during calibration
+AUTO_MAX_SIZE = 140            #   (in pixels of the matching image)
+AUTO_SIZE_STEP = 1.11
+AUTO_TOP_MASK = 0.38           # ignore the top part of the icon (stack-count overlay)
+AUTO_PROBE_IDS = ("divine", "exalted", "chaos", "regal", "alch", "aug", "transmute",
+                  "annul", "chance", "vaal", "artificers", "gcp", "scrap", "bauble")
+AUTO_MAX_PROBES = 6
+ICON_EXTS = (".webp", ".png", ".jpg", ".jpeg")
+
+
+def _tier_rank(cid: str) -> Tuple[int, str]:
+    low = cid.lower()
+    rank = 0 if "lesser" in low else 3 if "perfect" in low else 2 if "greater" in low else 1
+    return (rank, low)
+
+
+def _masked_template(rgba: "np.ndarray", size: int) -> Tuple["np.ndarray", "np.ndarray"]:
+    """Resize an RGBA icon to size x size; return (RGB template, uint8 mask)."""
+    interp = cv2.INTER_AREA if size < rgba.shape[0] else cv2.INTER_CUBIC
+    r = cv2.resize(rgba, (size, size), interpolation=interp)
+    tpl = np.ascontiguousarray(r[:, :, :3])
+    mask = np.where(r[:, :, 3] > 140, 255, 0).astype(np.uint8)
+    mask[: int(size * AUTO_TOP_MASK), :] = 0
+    return tpl, mask
+
+
+def _match_masked(image: "np.ndarray", tpl: "np.ndarray", mask: "np.ndarray") -> "np.ndarray":
+    if tpl.shape[0] > image.shape[0] or tpl.shape[1] > image.shape[1] or not mask.any():
+        return np.zeros((1, 1), np.float32)
+    mask3 = cv2.merge([mask, mask, mask])
+    res = cv2.matchTemplate(image, tpl, cv2.TM_CCOEFF_NORMED, mask=mask3)
+    res = np.nan_to_num(res, nan=0.0, posinf=0.0, neginf=0.0)
+    return np.clip(res, -1.0, 1.0)
+
+
+def _top_peaks(res: "np.ndarray", k: int, radius: int) -> List[Tuple[float, int, int]]:
+    """Up to k best (score, x, y) peaks, suppressing a radius around each."""
+    res = res.copy()
+    peaks = []
+    for _ in range(k):
+        _, mx, _, loc = cv2.minMaxLoc(res)
+        if mx <= 0:
+            break
+        peaks.append((float(mx), loc[0], loc[1]))
+        x0, y0 = max(0, loc[0] - radius), max(0, loc[1] - radius)
+        res[y0: loc[1] + radius + 1, x0: loc[0] + radius + 1] = -1.0
+    return peaks
+
+
+def _iou(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> float:
+    ax1, ay1, bx1, by1 = a[0] + a[2], a[1] + a[3], b[0] + b[2], b[1] + b[3]
+    iw = max(0, min(ax1, bx1) - max(a[0], b[0]))
+    ih = max(0, min(ay1, by1) - max(a[1], b[1]))
+    inter = iw * ih
+    union = a[2] * a[3] + b[2] * b[3] - inter
+    return inter / union if union > 0 else 0.0
+
+
 class StashScanner:
-    def __init__(self, templates_dir):
+    def __init__(self, templates_dir, icons_dir=None, profile_dir=None):
         self.templates_dir = Path(templates_dir)
+        self.icons_dir = Path(icons_dir) if icons_dir else None
+        self.profile_dir = Path(profile_dir) if profile_dir else None
+        self._last_scan: Optional[dict] = None
+        self._last_icon_px_full: Optional[int] = None
+        for d in (self.templates_dir, self.icons_dir, self.profile_dir):
+            if d is None:
+                continue
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+
+    # ---- downloaded icons (automatic recognition) ------------------------- #
+    def icon_files(self, currencies: Dict[str, str]) -> Dict[str, str]:
+        """cid -> cached icon path for every currency that has a downloaded icon."""
+        out: Dict[str, str] = {}
+        if not self.icons_dir:
+            return out
+        for cid in currencies:
+            for ext in ICON_EXTS:
+                p = self.icons_dir / f"{_safe_id(cid)}{ext}"
+                if p.exists():
+                    out[cid] = str(p)
+                    break
+        return out
+
+    # ---- screen calibration profile ---------------------------------------- #
+    # profile.json = {"last": "2560x1440",
+    #                 "screens": {"2560x1440": {"icon_px": 64, "updated": t,
+    #                                          "slots": {cid: [x, y, w, h]}}}}
+    # plus <profile_dir>/<WxH>/<cid>.png native-resolution crops of each slot.
+    def _load_profile(self) -> dict:
+        if not self.profile_dir:
+            return {}
         try:
-            self.templates_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.profile_dir / "profile.json", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_profile(self, prof: dict) -> None:
+        if not self.profile_dir:
+            return
+        try:
+            self.profile_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.profile_dir / "profile.json.part"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(prof, fh, indent=1)
+            os.replace(tmp, self.profile_dir / "profile.json")
         except Exception:
             pass
+
+    def calibration_status(self) -> dict:
+        prof = self._load_profile()
+        key = prof.get("last")
+        entry = (prof.get("screens") or {}).get(key) if key else None
+        if not entry:
+            return {"calibrated": False, "resolution": None, "icon_px": None, "slots": 0, "updated": 0}
+        slots = len(entry.get("slots") or {})
+        return {"calibrated": slots >= 3, "resolution": key, "icon_px": entry.get("icon_px"),
+                "slots": slots, "updated": float(entry.get("updated") or 0)}
+
+    def _verify_profile_slots(self, img: Image.Image, key: str, entry: dict,
+                              currencies: Dict[str, str]) -> Dict[str, ScanHit]:
+        """Re-check every saved slot of this screen against its native crop."""
+        hits: Dict[str, ScanHit] = {}
+        full = np.array(img)
+        H, W = full.shape[:2]
+        res_dir = self.profile_dir / key
+        for cid, box in (entry.get("slots") or {}).items():
+            if cid not in currencies:
+                continue
+            try:
+                crop = np.array(Image.open(res_dir / f"{_safe_id(cid)}.png").convert("RGB"))
+            except Exception:
+                continue
+            ch, cw = crop.shape[:2]
+            lower = crop[int(ch * AUTO_TOP_MASK):, :]       # skip the stack-count overlay
+            x, y, w, h = [int(v) for v in box]
+            pad = max(4, w // 6)
+            x0, y0 = max(0, x - pad), max(0, y - pad)
+            x1, y1 = min(W, x + w + pad), min(H, y + h + pad)
+            region = full[y0:y1, x0:x1]
+            if lower.shape[0] < 4 or region.shape[0] < lower.shape[0] or region.shape[1] < lower.shape[1]:
+                continue
+            res = cv2.matchTemplate(region, lower, cv2.TM_CCOEFF_NORMED)
+            res = np.nan_to_num(res, nan=0.0, posinf=0.0, neginf=0.0)
+            _, mx, _, loc = cv2.minMaxLoc(res)
+            if mx < PROFILE_VERIFY:
+                continue
+            nx, ny = x0 + loc[0], y0 + loc[1] - int(ch * AUTO_TOP_MASK)
+            nbox = (nx, max(0, ny), cw, ch)
+            qty = _read_qty_for_box(img, nbox)
+            hits[cid] = ScanHit(cid, currencies.get(cid, cid), qty, round(float(mx), 3), "icon", nbox)
+        return hits
+
+    def _update_profile(self, img: Image.Image, key: str, hits: Dict[str, ScanHit],
+                        icon_px: Optional[int]) -> None:
+        """Save confident slots (native crops + positions) for this screen."""
+        if not self.profile_dir:
+            return
+        good = {cid: h for cid, h in hits.items()
+                if h.method == "icon" and h.box and not h.uncertain and h.confidence >= AUTO_CONFIDENT}
+        if not good:
+            return
+        prof = self._load_profile()
+        screens = prof.setdefault("screens", {})
+        entry = screens.setdefault(key, {"slots": {}})
+        slots = entry.setdefault("slots", {})
+        res_dir = self.profile_dir / key
+        res_dir.mkdir(parents=True, exist_ok=True)
+        for cid, h in good.items():
+            box = [int(v) for v in h.box]
+            # a slot belongs to one currency: drop stale entries that overlap it
+            for other in [o for o, ob in slots.items() if o != cid and _iou(tuple(ob), tuple(box)) >= 0.5]:
+                slots.pop(other, None)
+            try:
+                img.crop((box[0], box[1], box[0] + box[2], box[1] + box[3])).save(
+                    res_dir / f"{_safe_id(cid)}.png", "PNG")
+                slots[cid] = box
+            except Exception:
+                continue
+        sizes = sorted(b[2] for b in slots.values())
+        entry["icon_px"] = icon_px or (sizes[len(sizes) // 2] if sizes else None)
+        entry["updated"] = time.time()
+        prof["last"] = key
+        self._save_profile(prof)
+
+    def confirm_slot(self, cid: str) -> bool:
+        """The user reviewed an uncertain hit and kept it: remember that slot."""
+        last = getattr(self, "_last_scan", None)
+        if not last or not self.profile_dir or cid not in last["boxes"]:
+            return False
+        img, key, box = last["image"], last["key"], [int(v) for v in last["boxes"][cid]]
+        prof = self._load_profile()
+        entry = prof.setdefault("screens", {}).setdefault(key, {"slots": {}})
+        slots = entry.setdefault("slots", {})
+        res_dir = self.profile_dir / key
+        try:
+            res_dir.mkdir(parents=True, exist_ok=True)
+            img.crop((box[0], box[1], box[0] + box[2], box[1] + box[3])).save(
+                res_dir / f"{_safe_id(cid)}.png", "PNG")
+        except Exception:
+            return False
+        for other in [o for o, ob in slots.items() if o != cid and _iou(tuple(ob), tuple(box)) >= 0.5]:
+            slots.pop(other, None)
+        slots[cid] = box
+        entry.setdefault("icon_px", box[2])
+        entry["updated"] = time.time()
+        prof["last"] = key
+        self._save_profile(prof)
+        return True
+
+    def learn_correction(self, wrong_cid: str, right_cid: str) -> bool:
+        """The user fixed a misidentified slot: relabel it in the screen profile."""
+        last = getattr(self, "_last_scan", None)
+        if not last or not self.profile_dir or wrong_cid == right_cid:
+            return False
+        box = last["boxes"].get(wrong_cid)
+        if not box:
+            return False
+        img, key = last["image"], last["key"]
+        prof = self._load_profile()
+        entry = prof.setdefault("screens", {}).setdefault(key, {"slots": {}})
+        slots = entry.setdefault("slots", {})
+        res_dir = self.profile_dir / key
+        try:
+            res_dir.mkdir(parents=True, exist_ok=True)
+            x, y, w, h = [int(v) for v in box]
+            img.crop((x, y, x + w, y + h)).save(res_dir / f"{_safe_id(right_cid)}.png", "PNG")
+        except Exception:
+            return False
+        slots.pop(wrong_cid, None)
+        try:
+            (res_dir / f"{_safe_id(wrong_cid)}.png").unlink()
+        except Exception:
+            pass
+        slots[right_cid] = [int(v) for v in box]
+        entry["updated"] = time.time()
+        prof["last"] = key
+        self._save_profile(prof)
+        last["boxes"][right_cid] = last["boxes"].pop(wrong_cid)
+        return True
 
     # ---- templates -------------------------------------------------------- #
     def templates(self) -> Dict[str, List[str]]:
@@ -250,17 +517,55 @@ class StashScanner:
             except Exception as e:
                 tpls = {}
                 notes.append(f"Could not read icon templates: {e}")
-            if not tpls:
-                notes.append("No icon templates saved yet - use Teach Icons to save a few icon "
-                              "templates (one crop per currency) for reliable icon recognition.")
+            safe_tpl = {_safe_id(t) for t in tpls}
+            auto_icons = {cid: p for cid, p in self.icon_files(currencies).items()
+                          if _safe_id(cid) not in safe_tpl}
+            if not tpls and not auto_icons:
+                notes.append("No currency icons available yet - they download automatically on "
+                             "your first scan or market refresh (needs internet once).")
             elif not HAS_CV:
                 notes.append("OpenCV is not installed, so icon matching is disabled. "
                               "Install it with: pip install opencv-python numpy")
             else:
+                key = f"{img.width}x{img.height}"
+                entry = (self._load_profile().get("screens") or {}).get(key)
+                self._last_icon_px_full = None
+                verified: Dict[str, ScanHit] = {}
+                if entry:
+                    try:
+                        verified = self._verify_profile_slots(img, key, entry, currencies)
+                        icon_hits.update(verified)
+                    except Exception as e:
+                        notes.append(f"Screen profile check failed: {e}")
+                remaining = {cid: p for cid, p in auto_icons.items() if cid not in verified}
+                if remaining:
+                    try:
+                        icon_hits.update(self._match_auto_icons(
+                            img, remaining, currencies, notes,
+                            known_size_full=(entry or {}).get("icon_px"),
+                            occupied=tuple(h.box for h in verified.values())))
+                    except Exception as e:
+                        notes.append(f"Automatic icon matching failed: {e}")
                 try:
-                    icon_hits = self._match_icons(img, tpls, currencies, notes)
+                    self._update_profile(img, key, icon_hits, self._last_icon_px_full)
                 except Exception as e:
-                    notes.append(f"Icon matching failed: {e}")
+                    notes.append(f"Could not save the screen profile: {e}")
+                self._last_scan = {"image": img, "key": key,
+                                   "boxes": {c: h.box for c, h in icon_hits.items() if h.box}}
+                st = self.calibration_status()
+                if verified:
+                    notes.append(f"Screen profile {key}: {len(verified)} saved slot(s) recognised instantly.")
+                elif st.get("calibrated"):
+                    notes.append(f"Auto-calibrated for your screen ({key}, icons ~{st.get('icon_px')} px); "
+                                 "profile saved for faster future scans.")
+                unsure = [h.name for h in icon_hits.values() if h.uncertain]
+                if unsure:
+                    notes.append("Please confirm: " + ", ".join(sorted(unsure)))
+                if tpls:
+                    try:
+                        icon_hits.update(self._match_icons(img, tpls, currencies, notes))
+                    except Exception as e:
+                        notes.append(f"Icon matching failed: {e}")
 
             # 2) text OCR
             if not HAS_TESS:
@@ -373,6 +678,185 @@ class StashScanner:
                 except Exception:
                     qty = None
             hits[cid] = ScanHit(cid, currencies.get(cid, cid), qty, round(score, 3), "icon", box)
+        return hits
+
+    # ---- automatic icon matching (downloaded icons) ----------------------- #
+    def _match_auto_icons(self, img: Image.Image, icons: Dict[str, str],
+                          currencies: Dict[str, str], notes: List[str],
+                          known_size_full: Optional[int] = None,
+                          occupied: Tuple = ()) -> Dict[str, ScanHit]:
+        full = np.array(img)
+        H, W = full.shape[:2]
+        f = min(1.0, MATCH_MAX_WIDTH / float(W)) if W else 1.0
+        small = cv2.resize(full, (max(1, round(W * f)), max(1, round(H * f))),
+                           interpolation=cv2.INTER_AREA) if f < 1.0 else full
+        # Coarse copy for fast calibration / candidate search.
+        c = 0.5 if small.shape[1] > 900 else 1.0
+        coarse = cv2.resize(small, (max(1, round(small.shape[1] * c)), max(1, round(small.shape[0] * c))),
+                            interpolation=cv2.INTER_AREA) if c < 1.0 else small
+
+        rgba: Dict[str, "np.ndarray"] = {}
+        for cid, p in icons.items():
+            try:
+                im = Image.open(p).convert("RGBA")
+                rgba[cid] = np.array(im)
+            except Exception as e:
+                notes.append(f"Skipped unreadable icon for {currencies.get(cid, cid)}: {e}")
+        if not rgba:
+            return {}
+        # Lesser/Greater/Perfect tiers often share identical artwork: search each
+        # distinct icon once and resolve the tier afterwards.
+        by_hash: Dict[bytes, List[str]] = {}
+        for cid, arr in rgba.items():
+            by_hash.setdefault(arr.tobytes(), []).append(cid)
+        groups: Dict[str, List[str]] = {}
+        for members in by_hash.values():
+            members.sort(key=_tier_rank)
+            groups[members[0]] = members
+        rgba = {rep: rgba[rep] for rep in groups}
+
+        # 1) calibrate the on-screen icon size with a few common currencies
+        best_size, best_quality = None, -1.0
+        probes = [p for p in AUTO_PROBE_IDS if p in rgba]
+        probes += [cid for cid in rgba if cid not in probes]
+        probes = probes[:AUTO_MAX_PROBES]
+        max_size = min(AUTO_MAX_SIZE, small.shape[0], small.shape[1])
+        sizes = []
+        s = float(AUTO_MIN_SIZE)
+        while s <= max_size:
+            sizes.append(int(round(s)))
+            s *= AUTO_SIZE_STEP
+        for size in (sizes if not known_size_full else []):
+            cs = max(10, int(round(size * c)))
+            scores = []
+            for cid in probes:
+                tpl, mask = _masked_template(rgba[cid], cs)
+                scores.append(float(_match_masked(coarse, tpl, mask).max()))
+            scores.sort(reverse=True)
+            quality = sum(scores[:3]) / max(1, len(scores[:3]))
+            if quality > best_quality:
+                best_size, best_quality = size, quality
+        if known_size_full:   # screen profile already knows the icon size: skip calibration
+            best_size = max(AUTO_MIN_SIZE // 2, int(round(known_size_full * f)))
+        if best_size is None:
+            return {}
+        # refine around the coarse optimum at full matching resolution
+        refine = [] if known_size_full else sorted(
+            {max(AUTO_MIN_SIZE // 2, int(round(best_size * r))) for r in (0.94, 0.97, 1.0, 1.03, 1.06)})
+        best_q2 = -1.0
+        for size in refine:
+            scores = []
+            for cid in probes[:4]:
+                tpl, mask = _masked_template(rgba[cid], size)
+                scores.append(float(_match_masked(small, tpl, mask).max()))
+            scores.sort(reverse=True)
+            q = sum(scores[:3]) / max(1, len(scores[:3]))
+            if q > best_q2:
+                best_q2, best_size = q, size
+        size = best_size
+        self._last_icon_px_full = int(round(size / f))
+
+        # 2) candidate locations for every currency at the calibrated size
+        cand: List[Tuple[float, str, Tuple[int, int, int, int]]] = []   # small-image coords
+        cs = max(10, int(round(size * c)))
+        pad = max(4, size // 4)
+        for cid, arr in rgba.items():
+            tpl_c, mask_c = _masked_template(arr, cs)
+            peaks = _top_peaks(_match_masked(coarse, tpl_c, mask_c), AUTO_PEAKS, max(3, cs // 2))
+            for _, px, py in peaks:
+                x0 = max(0, int(px / c) - pad)
+                y0 = max(0, int(py / c) - pad)
+                x1 = min(small.shape[1], x0 + size + 2 * pad)
+                y1 = min(small.shape[0], y0 + size + 2 * pad)
+                tpl, mask = _masked_template(arr, size)
+                res = _match_masked(small[y0:y1, x0:x1], tpl, mask)
+                _, mx, _, loc = cv2.minMaxLoc(res)
+                if mx >= AUTO_CANDIDATE:
+                    cand.append((float(mx), cid, (x0 + loc[0], y0 + loc[1], size, size)))
+
+        # 3) decide each slot: every currency that fits it is composited onto the
+        #    slot's own background and compared on identical pixels (handles the
+        #    lookalike Lesser/Greater/Perfect tiers fairly).
+        occ_small = [tuple(int(round(v * f)) for v in ob) for ob in occupied]
+        cand.sort(key=lambda t: -t[0])
+        clusters: List[List[Tuple[float, str, Tuple[int, int, int, int]]]] = []
+        for item in cand:
+            if any(_iou(item[2], ob) >= 0.3 for ob in occ_small):
+                continue
+            for cl in clusters:
+                if _iou(item[2], cl[0][2]) >= 0.3:
+                    if all(x[1] != item[1] for x in cl):
+                        cl.append(item)
+                    break
+            else:
+                clusters.append([item])
+
+        decided: List[Tuple[float, str, Tuple[int, int, int, int], bool]] = []
+        for cl in clusters:
+            if cl[0][0] < AUTO_THRESHOLD:          # nothing fits this spot well enough
+                continue
+            x, y, w, h = cl[0][2]
+            sp = 2
+            X0, Y0 = max(0, x - sp), max(0, y - sp)
+            patch = small[Y0: min(small.shape[0], y + h + sp), X0: min(small.shape[1], x + w + sp)]
+            union = np.zeros((h, w), np.uint8)
+            tpls = {}
+            for _, cid, _ in cl:
+                r = cv2.resize(rgba[cid], (w, h), interpolation=cv2.INTER_AREA)
+                tpls[cid] = r
+                union |= (r[:, :, 3] > 40).astype(np.uint8)
+            core = small[y: y + h, x: x + w]
+            if core.shape[:2] != (h, w):
+                continue
+            bg_px = core[union == 0]
+            if len(bg_px) >= 8:
+                bg = np.median(bg_px, axis=0)
+            else:
+                flat = core.reshape(-1, 3)
+                bg = np.median(flat[np.argsort(flat.sum(1))[: max(1, len(flat) // 10)]], axis=0)
+            top = int(h * AUTO_TOP_MASK)
+            scored = []
+            for _, cid, _ in cl:
+                r = tpls[cid].astype(np.float32)
+                a = r[:, :, 3:4] / 255.0
+                comp = (r[:, :, :3] * a + bg.reshape(1, 1, 3) * (1 - a)).astype(np.uint8)
+                res = cv2.matchTemplate(patch[top:, :] if patch.shape[0] > top else patch,
+                                        np.ascontiguousarray(comp[top:, :]), cv2.TM_CCOEFF_NORMED)
+                res = np.nan_to_num(res, nan=0.0, posinf=0.0, neginf=0.0)
+                scored.append((float(res.max()), cid))
+            scored.sort(reverse=True)
+            best_score, best_cid = scored[0]
+            if best_score < AUTO_SLOT_ACCEPT:
+                continue
+            unsure = best_score < AUTO_CONFIDENT or (
+                len(scored) > 1 and best_score - scored[1][0] < AUTO_AMBIGUOUS_MARGIN)
+            decided.append((best_score, best_cid, (x, y, w, h), unsure))
+
+        # a currency occupies only one slot. Shared-artwork tiers: give each matching
+        # slot a different tier in reading order and ask the user to confirm.
+        decided.sort(key=lambda t: -t[0])
+        by_rep: Dict[str, list] = {}
+        for item in decided:
+            by_rep.setdefault(item[1], []).append(item)
+        assigned: List[Tuple[float, str, Tuple[int, int, int, int], bool]] = []
+        for rep, items in by_rep.items():
+            members = groups.get(rep, [rep])
+            if len(members) == 1:
+                assigned.append(items[0])
+                continue
+            items = items[: len(members)]
+            row = max(1, size // 2)
+            items.sort(key=lambda t: (t[2][1] // row, t[2][0]))
+            for member, (score, _, b, _) in zip(members, items):
+                assigned.append((score, member, b, True))
+            if len(items) >= 1:
+                notes.append("Tiers share the same icon art (" + " / ".join(
+                    currencies.get(m, m) for m in members) + ") - please confirm which tier each slot is.")
+        hits: Dict[str, ScanHit] = {}
+        for score, cid, (x, y, w, h), unsure in assigned:
+            box = (int(round(x / f)), int(round(y / f)), int(round(w / f)), int(round(h / f)))
+            qty = _read_qty_for_box(img, box)
+            hits[cid] = ScanHit(cid, currencies.get(cid, cid), qty, round(score, 3), "icon", box, unsure)
         return hits
 
     # ---- text OCR --------------------------------------------------------- #

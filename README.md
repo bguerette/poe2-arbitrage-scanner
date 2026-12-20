@@ -18,8 +18,10 @@ Main features:
   - *Capital-capped loop:* the largest loop your capital can pay for.
   - *Custom calculator:* enter your own amounts.
 - **Gold fee estimate** for the trades in a loop.
-- **Stash scanner:** you teach it currency icons (OpenCV template matching).
-  Tesseract OCR reads stack counts, and the results go into a table you can edit.
+- **Stash scanner:** paste one screenshot of your Currency Stash Tab and it
+  recognises every currency automatically (no manual labelling). It
+  auto-calibrates to your screen, Tesseract OCR reads stack counts, and the
+  results go into a table you can edit.
 - **? help button** that opens an in-app explanation.
 
 ---
@@ -33,7 +35,9 @@ The app is designed to stay inside the Path of Exile Terms of Use:
 - It **does not automate input.** No clicks, keypresses, macros or bots.
 - It **does not send whispers** or trade messages for you.
 - Its only online data is **public aggregator data from poe.ninja**. It downloads
-  that data only when you press Refresh, and the cooldown limits how often.
+  market data only when you press Refresh, and the cooldown limits how often.
+  The official currency icons are downloaded once from poe.ninja's public image
+  server (on the first stash scan or refresh) and cached locally.
 - It only looks at **screenshots you give it**. It doesn't capture your screen.
 
 You make every trade yourself, by hand, in Alva's Currency Exchange in game.
@@ -92,24 +96,38 @@ Data** to load live poe.ninja rates.
 
 ---
 
-## Teaching icon templates (stash scanner)
+## Stash scanner (automatic)
 
-The scanner doesn't come with icons. You teach it from your own screenshots, so
-the icons match your resolution and UI scale.
+All you need to do is paste **one screenshot of your open Currency Stash Tab**.
+There is nothing to label or teach.
 
-1. In game, open the stash tab that holds your currency and take a screenshot
-   (for example `Win + Shift + S`, or the Print Screen key, then save it as PNG).
-2. In the app's stash scanner, load the screenshot.
-3. Click **Teach Icons**, select one currency icon, and choose which currency it
-   is. The app saves it in `templates\` as `<currency-id>.png`.
-4. Repeat for each currency you hold. You can teach more than one picture for
-   the same currency (saved as `<id>__2.png` and so on). This helps when
-   screenshots differ.
-5. Scan the screenshot. The table lists each currency it finds and its stack
-   count (read by OCR when Tesseract is installed). **Check and correct the
-   table.** You can always edit the amounts by hand.
+1. In game, open your **Currency Stash Tab** and take a full-screen screenshot
+   (`Print Screen`, or `Win + Shift + S`).
+2. In the app, press `Ctrl + V` (or click **Paste Screenshot (Ctrl+V)**), or
+   click **Upload Screenshot** for a saved PNG. **Snip screen** lets you drag a
+   box over the stash instead.
+3. The first scan downloads the official currency icons once and
+   **auto-calibrates**: it finds the stash panel and its slot grid, works out
+   your resolution, UI scale and brightness/HDR, and saves a local screen
+   profile. The badge then shows **Auto-Calibrated for Your Screen**, and later
+   scans are instant.
+4. **Check the table.** Amber values were filled by the scan; orange
+   *Please confirm* values were ambiguous matches. Stack counts are read by OCR
+   when Tesseract is installed; otherwise type them in.
+5. **Correcting a value teaches the scanner.** If a slot was read as the wrong
+   currency, set that currency to 0 and enter the amount on the right one. The
+   scanner quietly updates its screen profile so it gets that slot right next
+   time.
 
-See `templates\README.txt` for the naming rules.
+Local caches (safe to delete; they are rebuilt automatically):
+
+- `data\icons\` holds the currency icons from poe.ninja's public CDN.
+- `data\scanner_profile\` holds your screen calibration profile.
+
+**Optional override:** if one icon is still misread, load a screenshot and
+click **Fix a misread icon...**, drag a box around that icon and pick its
+correct name. It is saved in `templates\` as `<currency-id>.png` (see
+`templates\README.txt`) and is used alongside the automatic icons.
 
 ---
 
@@ -155,7 +173,7 @@ ROI. Check that you have enough gold before you start a loop.
 | HTTP **429** (rate limited) | poe.ninja asked the app to slow down. The app stops early and keeps the data it already has. Wait a few minutes before refreshing again. |
 | "API unreachable" / still showing DEMO | Check your internet connection or firewall. The app falls back to cached or demo data when it can't connect. |
 | OCR reads wrong numbers | Correct the numbers in the editable table. Use full-resolution PNG screenshots, not scaled or JPEG ones. Check that Tesseract is installed in `C:\Program Files\Tesseract-OCR`. |
-| Icons are not detected | Teach the icons again from a screenshot taken at your current resolution and UI scale, or add an extra template (`<id>__2.png`). |
+| Icons are not detected | Make sure the whole Currency Stash Tab is visible in a full-resolution PNG screenshot. If you changed resolution or UI scale, just paste a new screenshot (it re-calibrates), or delete `data\scanner_profile\`. If icons failed to download, check your connection and scan again. For one stubborn icon, use **Fix a misread icon...**. |
 | Window is blurry or wrongly sized on a high-DPI screen | Right-click `pythonw.exe` (in `.venv\Scripts`) → *Properties* → *Compatibility* → *Change high DPI settings* → tick *Override high DPI scaling* (Application). Or change Windows display scaling. |
 | "Missing packages" message at start-up | Run `setup.bat` again, or run `pip install -r requirements.txt` inside `.venv`. |
 | App closes with an error | Look in `data\app.log` for the full error message. |
@@ -170,9 +188,11 @@ poe2_arbitrage/
 ├── ui.py                CustomTkinter interface (tabs, tables, help modal)
 ├── api_fetcher.py       poe.ninja fetching, cooldown, cache, demo data
 ├── arbitrage_engine.py  Loop detection, ROI, whole-number/capital sizing, fees
-├── stash_scanner.py     OpenCV template matching + Tesseract OCR
-├── templates/           Your taught icon templates (<currency-id>.png)
+├── stash_scanner.py     Automatic icon recognition, screen calibration + Tesseract OCR
+├── templates/           Optional "Fix a misread icon" overrides (<currency-id>.png)
 ├── data/                Cache, settings and app.log (created automatically)
+│   ├── icons/           Currency icons cached from poe.ninja's CDN
+│   └── scanner_profile/ Your saved screen calibration profile
 ├── tests/               Unit tests
 ├── requirements.txt     Python dependencies
 ├── setup.bat            One-time setup (creates .venv, installs packages)
@@ -191,7 +211,7 @@ pyinstaller --noconfirm --windowed --name PoE2ArbitrageScanner --collect-all cus
 ```
 
 The program is created in `dist\PoE2ArbitrageScanner\`. Copy the `templates`
-folder next to the `.exe`. The app saves its data in the folder that holds the
+folder next to the `.exe` if you saved any overrides. The app saves its data in the folder that holds the
 `.exe`. Tesseract OCR still has to be installed separately.
 
 ---

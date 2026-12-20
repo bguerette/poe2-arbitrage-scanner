@@ -13,6 +13,7 @@ ui.py - CustomTkinter GUI for the PoE 2 Currency Exchange Arbitrage Scanner.
 from __future__ import annotations
 
 import json
+import re
 import os
 import queue
 import threading
@@ -58,6 +59,7 @@ TEXT = "#e8dcc2"
 MUTED = "#9c8f78"
 GREEN = "#7fc97f"
 RED = "#d9665b"
+CONFIRM = "#ff6a2b"   # orange-red: ambiguous scan match, please confirm
 ENTRY_BG = "#120f0c"
 TITLE_FAMILY = "Palatino Linotype"
 BODY_FAMILY = "Segoe UI"
@@ -162,7 +164,9 @@ class App(ctk.CTk):
         self.data_dir = os.path.join(base_dir, "data")
         self.cache_dir = os.path.join(self.data_dir, "cache")
         self.templates_dir = os.path.join(base_dir, "templates")
-        for d in (self.data_dir, self.cache_dir, self.templates_dir):
+        self.icons_dir = os.path.join(self.data_dir, "icons")
+        self.profile_dir = os.path.join(self.data_dir, "scanner_profile")
+        for d in (self.data_dir, self.cache_dir, self.templates_dir, self.icons_dir, self.profile_dir):
             os.makedirs(d, exist_ok=True)
         self.settings_path = os.path.join(self.data_dir, "settings.json")
         self.settings = self._load_settings()
@@ -179,16 +183,24 @@ class App(ctk.CTk):
         self.f_body = ctk.CTkFont(family=BODY_FAMILY, size=13)
         self.f_bold = ctk.CTkFont(family=BODY_FAMILY, size=13, weight="bold")
         self.f_small = ctk.CTkFont(family=BODY_FAMILY, size=11)
+        self.f_btn = ctk.CTkFont(family=BODY_FAMILY, size=12, weight="bold")
         self.f_mono = ctk.CTkFont(family="Consolas", size=13)
 
         # State
         self.q: queue.Queue = queue.Queue()
-        self.fetcher = MarketFetcher(self.cache_dir, cooldown_s=120)
+        try:
+            self.fetcher = MarketFetcher(self.cache_dir, cooldown_s=120, icons_dir=self.icons_dir)
+        except TypeError:  # older api_fetcher without icon support
+            self.fetcher = MarketFetcher(self.cache_dir, cooldown_s=120)
         self.scanner = None
         self.scanner_error = _SCANNER_IMPORT_ERROR
         if StashScanner is not None:
             try:
-                self.scanner = StashScanner(self.templates_dir)
+                try:
+                    self.scanner = StashScanner(self.templates_dir, icons_dir=self.icons_dir,
+                                                profile_dir=self.profile_dir)
+                except TypeError:  # older stash_scanner without auto-calibration
+                    self.scanner = StashScanner(self.templates_dir)
             except Exception as exc:
                 self.scanner_error = str(exc)
         self.snapshot = None
@@ -201,6 +213,12 @@ class App(ctk.CTk):
         self.inv_rows: dict = {}        # cid -> dict(frame,name,entry,val,var)
         self.inv_invalid: set = set()
         self.hit_ids: set = set()
+        self.uncertain_ids: set = set()   # scan hits the user should confirm
+        self._last_scan_ids: set = set()  # every currency detected by the last scan
+        self._learn_cleared: set = set()  # scanned ids the user zeroed since the last scan
+        self._learn_added: set = set()    # unscanned ids the user entered since the last scan
+        self._learn_job = None
+        self._programmatic_set = False    # True while the app (not the user) writes an entry
         self.last_image = None
         self._thumb_img = None
         self._fetching = False
@@ -228,6 +246,7 @@ class App(ctk.CTk):
         # Startup: NO network - cached snapshot or demo data only.
         self._load_snapshot(self.fetcher.load_startup_snapshot(self.league_combo.get().strip() or "Standard"))
 
+        self._refresh_calibration_badge()
         self.after(100, self._poll_queue)
         self.after(250, self._tick_cooldown)
 
@@ -404,17 +423,34 @@ class App(ctk.CTk):
     def _build_scanner_card(self, parent) -> None:
         card = self._card(parent, "Stash Scanner")
         card.pack(fill="x", pady=(0, 8))
+        self.calib_badge = ctk.CTkLabel(card, text="", font=self.f_small, text_color=MUTED, anchor="w",
+                                        fg_color=PANEL2, corner_radius=10, height=22)
+        self.calib_badge.pack(anchor="w", padx=12, pady=(0, 4))
+
         btns = ctk.CTkFrame(card, fg_color="transparent")
-        btns.pack(fill="x", padx=10, pady=(2, 4))
+        btns.pack(fill="x", padx=10, pady=(2, 2))
         btns.grid_columnconfigure((0, 1), weight=1)
-        self.upload_btn = self._button(btns, "Upload", self._on_upload, height=30)
-        self.paste_btn = self._button(btns, "Paste (Ctrl+V)", self._paste_image, height=30)
-        self.snip_btn = self._button(btns, "Snip Screen", self._on_snip, height=30)
-        self.teach_btn = self._button(btns, "Teach Icons", self._open_teacher, height=30, state="disabled")
-        self.upload_btn.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
-        self.paste_btn.grid(row=0, column=1, sticky="ew", padx=2, pady=2)
-        self.snip_btn.grid(row=1, column=0, sticky="ew", padx=2, pady=2)
-        self.teach_btn.grid(row=1, column=1, sticky="ew", padx=2, pady=2)
+        self.paste_btn = self._button(btns, "Paste Screenshot (Ctrl+V)", self._paste_image,
+                                      primary=True, height=32, font=self.f_btn)
+        self.upload_btn = self._button(btns, "Upload Screenshot", self._on_upload, primary=True, height=32,
+                                       font=self.f_btn)
+        self.paste_btn.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
+        self.upload_btn.grid(row=0, column=1, sticky="ew", padx=2, pady=2)
+
+        ctk.CTkLabel(card, text="Open your Currency Stash Tab in game, take a full-screen screenshot "
+                                "(Win+Shift+S or PrtSc), then paste it here.",
+                     text_color=MUTED, font=self.f_small, justify="left", anchor="w",
+                     wraplength=320).pack(fill="x", padx=12, pady=(2, 2))
+
+        links = ctk.CTkFrame(card, fg_color="transparent")
+        links.pack(fill="x", padx=8, pady=(0, 2))
+        link_opts = dict(fg_color="transparent", hover_color=PANEL2, text_color=GOLD,
+                         font=self.f_small, height=22, corner_radius=4, border_width=0)
+        self.snip_btn = ctk.CTkButton(links, text="Snip screen", width=10, command=self._on_snip, **link_opts)
+        self.snip_btn.pack(side="left")
+        self.fix_btn = ctk.CTkButton(links, text="Fix a misread icon...", width=10,
+                                     command=self._open_teacher, **link_opts)
+        self.fix_btn.pack(side="right")
 
         row = ctk.CTkFrame(card, fg_color="transparent")
         row.pack(fill="x", padx=12, pady=(2, 10))
@@ -425,7 +461,7 @@ class App(ctk.CTk):
                                         font=self.f_small, justify="left", anchor="nw", wraplength=210)
         self.scan_status.pack(side="left", fill="both", expand=True, padx=(10, 0))
         if self.scanner is None:
-            for b in (self.upload_btn, self.paste_btn, self.snip_btn):
+            for b in (self.upload_btn, self.paste_btn, self.snip_btn, self.fix_btn):
                 b.configure(state="disabled")
 
     def _capabilities_text(self) -> str:
@@ -437,7 +473,34 @@ class App(ctk.CTk):
             caps = {}
         cv = "OpenCV \u2713" if caps.get("opencv") else "OpenCV \u2717"
         ts = "Tesseract \u2713" if caps.get("tesseract") else "Tesseract \u2717 (numbers need manual entry)"
-        return f"Load a stash screenshot to auto-fill.\n{cv} {DOT} {ts}"
+        return f"Every currency is recognised automatically.\n{cv} {DOT} {ts}"
+
+    def _calibration_status(self) -> dict:
+        fn = getattr(self.scanner, "calibration_status", None) if self.scanner is not None else None
+        if fn is None:
+            return {}
+        try:
+            return fn() or {}
+        except Exception:
+            return {}
+
+    def _refresh_calibration_badge(self) -> None:
+        badge = getattr(self, "calib_badge", None)
+        if badge is None:
+            return
+        if self.scanner is None:
+            badge.configure(text="  Scanner unavailable  ", text_color=MUTED)
+            return
+        st = self._calibration_status()
+        if st.get("calibrated"):
+            parts = ["\u2713 Auto-Calibrated for Your Screen"]
+            if st.get("resolution"):
+                parts.append(str(st["resolution"]))
+            if st.get("slots"):
+                parts.append(f"{st['slots']} slots")
+            badge.configure(text="  " + f" {DOT} ".join(parts) + "  ", text_color=GREEN)
+        else:
+            badge.configure(text="  Not calibrated yet - paste one stash screenshot  ", text_color=MUTED)
 
     # -- Capital card ------------------------------------------------------
     def _build_capital_card(self, parent) -> None:
@@ -496,13 +559,20 @@ class App(ctk.CTk):
         if not row:
             return
         if cid in self.inv_invalid:
-            row["entry"].configure(border_color=RED)
+            row["entry"].configure(border_color=RED, border_width=2)
+        elif cid in self.uncertain_ids:
+            row["entry"].configure(border_color=CONFIRM, border_width=2)
         elif cid in self.hit_ids:
-            row["entry"].configure(border_color=AMBER)
+            row["entry"].configure(border_color=AMBER, border_width=2)
         else:
-            row["entry"].configure(border_color=BORDER)
-        row["name"].configure(text_color=AMBER if cid in self.hit_ids else
-                              (TEXT if self.inventory.get(cid, 0) > 0 else MUTED))
+            row["entry"].configure(border_color=BORDER, border_width=2)
+        if cid in self.uncertain_ids:
+            name_color = CONFIRM
+        elif cid in self.hit_ids:
+            name_color = AMBER
+        else:
+            name_color = TEXT if self.inventory.get(cid, 0) > 0 else MUTED
+        row["name"].configure(text_color=name_color)
         ex = self.snapshot.value_in(cid, "exalted") if self.snapshot else None
         qty = self.inventory.get(cid, 0)
         if ex is None:
@@ -525,6 +595,12 @@ class App(ctk.CTk):
                 self.inventory[cid] = v
             else:
                 self.inventory.pop(cid, None)
+            if not self._programmatic_set:
+                if cid in self.uncertain_ids and v > 0:
+                    self._schedule_confirm(cid)   # user reviewed it: remember this slot
+                self.uncertain_ids.discard(cid)  # the user looked at it: treat as confirmed
+                self._track_correction(cid, v)
+                self._refresh_inv_hint()
         self._style_inv_row(cid)
         self._schedule_recompute(350)
         self._schedule_save()
@@ -537,7 +613,101 @@ class App(ctk.CTk):
             self.inventory.pop(cid, None)
         row = self.inv_rows.get(cid)
         if row:
-            row["var"].set(str(qty) if qty else "")
+            self._programmatic_set = True
+            try:
+                row["var"].set(str(qty) if qty else "")
+            finally:
+                self._programmatic_set = False
+
+    def _refresh_inv_hint(self) -> None:
+        try:
+            text = self.inv_hint.cget("text")
+            owned_n = sum(1 for q in self.inventory.values() if q > 0)
+            self.inv_hint.configure(text=re.sub(r"^\d+ owned", f"{owned_n} owned", text))
+        except Exception:
+            pass
+
+    # -- Silent self-improvement ------------------------------------------
+    def _schedule_confirm(self, cid: str) -> None:
+        pending = getattr(self, "_confirm_pending", None)
+        if pending is None:
+            pending = self._confirm_pending = set()
+        pending.add(cid)
+        job = getattr(self, "_confirm_job", None)
+        if job:
+            self.after_cancel(job)
+        self._confirm_job = self.after(1500, self._flush_confirms)
+
+    def _flush_confirms(self) -> None:
+        self._confirm_job = None
+        fn = getattr(self.scanner, "confirm_slot", None) if self.scanner is not None else None
+        pending, self._confirm_pending = getattr(self, "_confirm_pending", set()), set()
+        if fn is None:
+            return
+        saved = 0
+        for cid in pending:
+            if self.inventory.get(cid, 0) <= 0 or cid in self._learn_cleared:
+                continue
+            try:
+                saved += 1 if fn(cid) else 0
+            except Exception:
+                pass
+        if saved:
+            self._refresh_calibration_badge()
+
+    def _track_correction(self, cid: str, v: int) -> None:
+        """Watch user edits after a scan: a scanned id zeroed + an unscanned id entered
+        (exactly one of each) means the scanner mislabelled that slot."""
+        if not self._last_scan_ids:
+            return
+        if cid in self._last_scan_ids:
+            if v == 0:
+                self._learn_cleared.add(cid)
+            else:
+                self._learn_cleared.discard(cid)
+        else:
+            if v > 0:
+                self._learn_added.add(cid)
+            else:
+                self._learn_added.discard(cid)
+        if self._learn_job:
+            self.after_cancel(self._learn_job)
+            self._learn_job = None
+        if len(self._learn_cleared) == 1 and len(self._learn_added) == 1:
+            # wait until the user stops typing before learning
+            self._learn_job = self.after(1500, self._maybe_learn)
+
+    def _maybe_learn(self) -> None:
+        self._learn_job = None
+        if not (len(self._learn_cleared) == 1 and len(self._learn_added) == 1):
+            return
+        wrong = next(iter(self._learn_cleared))
+        right = next(iter(self._learn_added))
+        if wrong not in getattr(self, "_scan_uncertain", set()):
+            return   # only relabel slots the scanner itself flagged as uncertain
+        if self.inventory.get(wrong, 0) > 0 or self.inventory.get(right, 0) <= 0:
+            return
+        self._learn_cleared.clear()
+        self._learn_added.clear()
+        fn = getattr(self.scanner, "learn_correction", None) if self.scanner is not None else None
+        if fn is None:
+            return
+        try:
+            ok = fn(wrong, right)
+        except Exception:
+            ok = False
+        if not ok:
+            return
+        self._last_scan_ids.discard(wrong)
+        self._last_scan_ids.add(right)
+        for ids in (self.hit_ids, self.uncertain_ids):
+            ids.discard(wrong)
+        self.hit_ids.add(right)
+        for c in (wrong, right):
+            self._style_inv_row(c)
+        name = self.snapshot.name(right) if self.snapshot else right
+        self.scan_status.configure(text=f"Learned: that slot is {name}.", text_color=MUTED)
+        self._refresh_calibration_badge()
 
     def _clear_inventory(self) -> None:
         if self.inventory and not messagebox.askyesno(
@@ -547,6 +717,10 @@ class App(ctk.CTk):
             self._set_inventory_value(cid, 0)
         self.inventory.clear()
         self.hit_ids.clear()
+        self.uncertain_ids.clear()
+        self._last_scan_ids = set()
+        self._learn_cleared.clear()
+        self._learn_added.clear()
         self.inv_invalid.clear()
         for cid in self.inv_rows:
             self._style_inv_row(cid)
@@ -929,6 +1103,8 @@ class App(ctk.CTk):
                         if err:
                             self.results_hint.configure(text=f"Engine error: {err}", text_color=RED)
                         self._populate_tree()
+                elif kind == "scan_progress":
+                    self.scan_status.configure(text=msg[1], text_color=MUTED)
                 elif kind == "scan_done":
                     self._scanning = False
                     self._apply_scan(msg[1], msg[2])
@@ -1317,7 +1493,6 @@ class App(ctk.CTk):
 
     def _set_image(self, img, label: str) -> None:
         self.last_image = img
-        self.teach_btn.configure(state="normal")
         try:
             if Image is not None:
                 th = img.copy()
@@ -1336,11 +1511,41 @@ class App(ctk.CTk):
         img = self.last_image
         names = {cid: self.snapshot.name(cid) for cid in self.snapshot.currencies}
         scanner = self.scanner
+        fetcher = self.fetcher
+        snapshot = self.snapshot
 
         def worker():
+            pre_notes = []
             try:
+                icon_fn = getattr(scanner, "icon_files", None)
+                ensure_fn = getattr(fetcher, "ensure_icons", None)
+                if icon_fn is not None and ensure_fn is not None:
+                    have = {}
+                    try:
+                        have = icon_fn(names) or {}
+                    except Exception:
+                        have = {}
+                    if not have:
+                        self.q.put(("scan_progress", "Downloading currency icons (first time only)..."))
+
+                        def progress(*args):
+                            if args and isinstance(args[0], str):
+                                text = args[0]
+                            elif len(args) >= 2:
+                                text = f"Downloading currency icons (first time only)... {args[0]}/{args[1]}"
+                            else:
+                                text = "Downloading currency icons (first time only)..."
+                            self.q.put(("scan_progress", text))
+
+                        try:
+                            n = ensure_fn(snapshot, progress=progress)
+                            if not n:
+                                pre_notes.append("No currency icons could be downloaded.")
+                        except Exception as exc:
+                            pre_notes.append(f"Icon download failed: {exc}")
+                        self.q.put(("scan_progress", "Scanning image ..."))
                 hits, notes = scanner.scan(img, names)
-                self.q.put(("scan_done", hits, notes))
+                self.q.put(("scan_done", hits, pre_notes + list(notes or [])))
             except Exception as exc:
                 self.q.put(("scan_error", f"Scan failed: {exc}"))
 
@@ -1350,9 +1555,22 @@ class App(ctk.CTk):
         hits = list(hits or [])
         notes = list(notes or [])
         self.hit_ids = set()
+        self.uncertain_ids = set()
+        self._learn_cleared = set()
+        self._learn_added = set()
+        if self._learn_job:
+            self.after_cancel(self._learn_job)
+            self._learn_job = None
         no_qty = []
+        unsure = []
         for h in hits:
             self.hit_ids.add(h.currency_id)
+            if getattr(h, "uncertain", False):
+                self.uncertain_ids.add(h.currency_id)
+                unsure.append(h.name)
+        self._last_scan_ids = set(self.hit_ids)
+        self._scan_uncertain = set(self.uncertain_ids)
+        for h in hits:
             if h.quantity is None:
                 no_qty.append(h.name)
                 continue
@@ -1365,20 +1583,33 @@ class App(ctk.CTk):
             self._style_inv_row(cid)
         if hits:
             msg = f"Found {len(hits)} currency stack(s) - highlighted in amber. Review every value!"
+            if unsure:
+                msg += f"\nPlease confirm: {', '.join(unsure[:4])}{' ...' if len(unsure) > 4 else ''}"
             if no_qty:
                 msg += f"\nNo number read for: {', '.join(no_qty[:3])}{' ...' if len(no_qty) > 3 else ''}"
-            color = AMBER
+            color = CONFIRM if unsure else AMBER
         else:
-            msg = "No known icons found. Use 'Teach Icons' once per currency, then re-scan."
+            msg = ("No currency stacks found. Make sure the Currency Stash Tab is open and "
+                   "fully visible in the screenshot.")
             color = AMBER
-        if notes:
-            msg += "\n" + str(notes[0])
+        useful = [n for n in notes if str(n).startswith(("Screen profile", "Auto-calibrated"))]
+        if not useful:
+            useful = [n for n in notes if not str(n).startswith(("Tiers share", "Please confirm", "Found "))
+                      and "Tesseract" not in str(n) and "stack count" not in str(n)]
+        if useful:
+            msg += "\n" + str(useful[0])
         self.scan_status.configure(text=msg, text_color=color)
+        self._refresh_calibration_badge()
         self._schedule_recompute(50)
         self._schedule_save()
 
     def _open_teacher(self) -> None:
-        if self.last_image is None or self.scanner is None or self.snapshot is None:
+        if self.scanner is None or self.snapshot is None:
+            return
+        if self.last_image is None:
+            self.scan_status.configure(
+                text="Paste or upload a stash screenshot first, then use 'Fix a misread icon'.",
+                text_color=AMBER)
             return
         if self._teacher is not None:
             try:
@@ -1418,7 +1649,7 @@ class TemplateTeacher(ctk.CTkToplevel):
         self.app = app
         self.scanner = scanner
         self.on_rescan = on_rescan
-        self.title("Teach Currency Icons")
+        self.title("Fix a Misread Icon")
         self.configure(fg_color=BG)
         self.transient(app)
         self.name_to_id = {}
@@ -1430,8 +1661,9 @@ class TemplateTeacher(ctk.CTkToplevel):
         self._rect = None
         self._start = None
 
-        ctk.CTkLabel(self, text="Drag a tight box around ONE currency icon (without the stack number), "
-                                "pick its name, then Save Template. Do this once per currency.",
+        ctk.CTkLabel(self, text="Optional override: if the scanner keeps misreading an icon, drag a tight box "
+                                "around that ONE icon (without the stack number), pick its correct name, then "
+                                "Save Template and Re-scan image.",
                      text_color=TEXT, font=app.f_body, wraplength=1080, justify="left").pack(
             fill="x", padx=12, pady=(10, 6))
         self.canvas = tk.Canvas(self, bg=PANEL2, highlightthickness=1, highlightbackground=BORDER,
@@ -1542,7 +1774,7 @@ class TemplateTeacher(ctk.CTkToplevel):
         except Exception as exc:
             self.status.configure(text=f"Could not save template: {exc}", text_color=RED)
             return
-        self.status.configure(text=f"Saved template for {label}. Teach more icons or press Re-scan image.",
+        self.status.configure(text=f"Saved template for {label}. Press Re-scan image to apply it.",
                               text_color=GREEN)
 
     def _rescan(self):
@@ -1558,35 +1790,45 @@ HELP_TABS = [
     ("Stash Screenshot", """\
 FILLING YOUR INVENTORY FROM A SCREENSHOT
 
-1. In Path of Exile 2, open your Currency stash tab (the one with fixed slots
-   for each orb) so every stack and its number is clearly visible.
+All you need to do is paste ONE screenshot of your open Currency Stash Tab.
+There is nothing to label or teach - every currency is recognised
+automatically.
 
-2. Capture it:
-   - Press Win+Shift+S (Windows Snipping Tool) and drag over the stash tab,
-     then press Ctrl+V in this app (or click "Paste (Ctrl+V)").
-   - Or click "Snip Screen": this window minimises and you drag a box over the
-     stash directly.
-   - Or save a screenshot to disk and click "Upload".
+1. In Path of Exile 2, open your Currency Stash Tab (the one with fixed slots
+   for each orb) so every stack and its number is visible.
 
-3. The first time, the scanner does not know what each icon looks like.
-   Click "Teach Icons", drag a tight box around ONE currency icon (leave the
-   stack number out if you can), pick its name and press "Save Template".
-   Do this once per currency icon you own; templates are stored in the
-   'templates' folder and reused for every future scan. Then press
-   "Re-scan image".
+2. Take a full-screen screenshot (PrtSc, or Win+Shift+S and select the whole
+   screen or just the stash), then press Ctrl+V in this app or click
+   "Paste Screenshot (Ctrl+V)". You can also click "Upload Screenshot" for a
+   saved image, or "Snip screen" to drag a box over the stash directly.
 
-4. Stack numbers are read with Tesseract OCR if it is installed (the scanner
+3. The very first scan downloads the official currency icons once (from
+   poe.ninja's public image server) and auto-calibrates: it finds the stash
+   panel, works out your resolution, UI scale and brightness/HDR, and saves
+   a local screen profile. The badge then reads "Auto-Calibrated for Your
+   Screen" and every later scan is instant.
+
+4. Review the result:
+   - Amber entries were filled by the scan - compare them with the game.
+   - Orange "Please confirm" entries were ambiguous matches; check the name
+     and the amount (editing the value marks it as confirmed).
+   - An invalid entry gets a red border and is ignored.
+   OCR can misread digits (1 vs 7, 0 vs 8, a missing digit on large stacks),
+   so just type over any wrong number.
+
+5. Correcting a wrong value teaches the scanner. If a slot was read as the
+   wrong currency, set that currency to 0 and type the amount into the right
+   one - the scanner quietly remembers that slot for next time. (For a
+   stubborn icon you can also use "Fix a misread icon...".)
+
+6. Stack numbers are read with Tesseract OCR if it is installed (the scanner
    card shows whether it was found). Without Tesseract the icons are still
    recognised and highlighted, but you must type the amounts yourself.
 
-5. ALWAYS review the result. Every entry the scanner filled is highlighted in
-   amber. OCR can misread digits (1 vs 7, 0 vs 8, a missing digit on large
-   stacks), so compare against the game and correct any value by typing in
-   the inventory list. An invalid entry gets a red border and is ignored.
-
-Privacy / safety: the app only looks at the image you give it. It never reads
-game memory, never hooks the game client, never sends keyboard or mouse input
-to the game, and never uploads your screenshots anywhere.
+Privacy / ToS: the app only analyses screenshots or clipboard images you
+give it. It never reads game memory, never hooks the game client, never
+automates or sends keyboard/mouse input to the game, and never uploads your
+screenshots anywhere.
 """),
     ("Clean vs Capped Loops", """\
 WHAT THE TWO LOOP SIZES MEAN

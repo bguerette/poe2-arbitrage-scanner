@@ -52,6 +52,23 @@ FALLBACK_LEAGUES = [
 
 ProgressFn = Optional[Callable[[str], None]]
 
+# Currency icons are only ever fetched from poe.ninja's public asset CDN.
+ICON_URL_PREFIX = "https://assets.poe.ninja/"
+ICON_REQUEST_GAP_S = 0.15
+_UNSAFE_FILENAME = re.compile(r'[\\/:*?"<>|\s]+')
+
+
+def icon_filename(cid: str, url: str = "") -> str:
+    """Local file name for a currency icon: <safe-id>.<ext from URL> (default .webp)."""
+    ext = os.path.splitext(url.split("?", 1)[0])[1].lower()
+    if ext not in (".webp", ".png", ".jpg", ".jpeg"):
+        ext = ".webp"
+    return (_UNSAFE_FILENAME.sub("_", cid).strip("._") or "item") + ext
+
+
+def cur_name(snap: "MarketSnapshot", cid: str) -> str:
+    return snap.name(cid)
+
 
 # --------------------------------------------------------------------------- #
 # Data classes
@@ -63,6 +80,7 @@ class Currency:
     value: float            # value in the reference unit (Divine Orbs)
     volume: float = 0.0     # traded volume, expressed in reference-unit value
     category: str = "Currency"
+    image: str = ""         # icon URL on poe.ninja's asset CDN (used by the stash scanner)
 
 
 @dataclass
@@ -152,9 +170,13 @@ class MarketFetcher:
         detail_count: int = 16,
         request_gap_s: float = 0.6,
         timeout_s: float = 15.0,
+        icons_dir: Optional[str] = None,
     ):
         self.cache_dir = cache_dir
         os.makedirs(cache_dir, exist_ok=True)
+        self.icons_dir = icons_dir
+        if icons_dir:
+            os.makedirs(icons_dir, exist_ok=True)
         self.cooldown_s = cooldown_s
         self.detail_count = detail_count
         self.request_gap_s = request_gap_s
@@ -237,6 +259,8 @@ class MarketFetcher:
         try:
             snap = self._fetch_live(league, progress, notes)
             self._save_cache(snap)
+            if self.icons_dir:
+                self.download_icons(snap, progress)
             return snap
         except Exception as exc:  # network down, league typo, API change ...
             notes.append(f"Live fetch failed: {exc}")
@@ -247,6 +271,70 @@ class MarketFetcher:
             mock = build_mock_snapshot(league)
             mock.notes = notes + ["API unreachable and no cache: showing built-in DEMO data."]
             return mock
+
+    # -- currency icons for the stash scanner ----------------------------------
+    def ensure_icons(self, snap: MarketSnapshot, progress: ProgressFn = None) -> int:
+        """Make sure every currency icon is cached (triggered by the user's first scan).
+
+        If the snapshot has no icon URLs (demo data or an old cache), the league
+        index is fetched once just to learn them.  Independent of the market
+        refresh cooldown; already-cached icons are never downloaded again.
+        """
+        if not self.icons_dir:
+            return 0
+        source = snap
+        if not any(c.image for c in snap.currencies.values()):
+            if progress:
+                progress("Looking up currency icons (first time only) ...")
+            ov = self._get("/economy/exchange/current/overview", league=snap.league, type="Currency")
+            curs = {}
+            for it in ov.get("items", []):
+                cid = it.get("id")
+                if cid:
+                    curs[cid] = Currency(cid, it.get("name") or cid, 1.0, image=it.get("image") or "")
+            source = MarketSnapshot(snap.league, curs, [], "icons", time.time())
+        return self.download_icons(source, progress)
+
+    def download_icons(self, snap: MarketSnapshot, progress: ProgressFn = None) -> int:
+        """Download icons that are not cached yet (part of a user-triggered refresh).
+
+        Icons come from poe.ninja's public asset CDN and are stored locally as
+        <currency-id>.<ext> so the stash scanner can recognise every currency
+        without the user teaching it.  Already-cached icons are never re-fetched.
+        Returns the number of icons downloaded.
+        """
+        if not self.icons_dir:
+            return 0
+        missing = []
+        for cid, cur in snap.currencies.items():
+            url = cur.image or ""
+            if not url.startswith(ICON_URL_PREFIX):
+                continue
+            if not os.path.exists(os.path.join(self.icons_dir, icon_filename(cid, url))):
+                missing.append((cid, url))
+        done = 0
+        for i, (cid, url) in enumerate(missing, 1):
+            if progress:
+                progress(f"Downloading currency icons {i}/{len(missing)} ...")
+            try:
+                r = self.session.get(url, timeout=self.timeout_s, headers={"Accept": "image/*"})
+                if r.status_code == 429:
+                    snap.notes.append("Icon download paused (rate limited) - the rest will load on a later refresh.")
+                    break
+                r.raise_for_status()
+                if not r.content or len(r.content) > 2_000_000:
+                    continue
+                path = os.path.join(self.icons_dir, icon_filename(cid, url))
+                with open(path + ".part", "wb") as f:
+                    f.write(r.content)
+                os.replace(path + ".part", path)
+                done += 1
+            except Exception as exc:
+                snap.notes.append(f"Icon for {cur_name(snap, cid)} not downloaded: {exc}")
+            time.sleep(ICON_REQUEST_GAP_S)
+        if done:
+            snap.notes.append(f"Downloaded {done} currency icon(s) for automatic stash recognition.")
+        return done
 
     def _fetch_live(self, league: str, progress: ProgressFn, notes: list) -> MarketSnapshot:
         def say(msg: str) -> None:
@@ -278,6 +366,7 @@ class MarketFetcher:
                 value=float(val),
                 volume=float(line.get("volumePrimaryValue") or 0.0),
                 category=it.get("category", "Currency"),
+                image=it.get("image") or "",
             )
         if not currencies:
             raise ValueError(f"no currency data returned for league '{league}' (check the league name)")
