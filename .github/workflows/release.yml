@@ -40,6 +40,10 @@ jobs:
           --add-data "templates;templates"
           main.py
 
+      - name: Add browser extension
+        shell: pwsh
+        run: Copy-Item -Recurse browser-extension dist\PoE2ArbitrageScanner\browser-extension
+
       - name: Smoke test (exe starts)
         shell: pwsh
         run: |

@@ -1,0 +1,33 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { width: 340px; font: 13px "Segoe UI", sans-serif; background: #0e0c0a; color: #e8dcc2; margin: 0; padding: 12px; }
+  h1 { font: bold 15px "Palatino Linotype", serif; color: #c8a24a; margin: 0 0 8px; }
+  label { display: block; color: #9c8f78; font-size: 11px; margin: 8px 0 2px; }
+  input { width: 100%; box-sizing: border-box; background: #120f0c; color: #e8dcc2; border: 1px solid #3a2f1f; border-radius: 4px; padding: 5px; }
+  button { margin-top: 10px; width: 100%; padding: 8px; border: 0; border-radius: 6px; background: #e0a526; color: #1a1206; font-weight: bold; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { margin-top: 10px; white-space: pre-wrap; font-size: 12px; }
+  .muted { color: #9c8f78; font-size: 11px; margin-top: 10px; }
+  .ok { color: #7fc97f; } .err { color: #d9665b; }
+</style>
+</head>
+<body>
+  <h1>&#10022; PoE 2 Stash Sync</h1>
+  <label for="account">Account name (with #1234)</label>
+  <input id="account" placeholder="YourName#1234" autocomplete="off">
+  <label for="league">League (exactly as on the trade site)</label>
+  <input id="league" placeholder="e.g. Standard" autocomplete="off">
+  <button id="go">Read my public currency stash</button>
+  <div id="status"></div>
+  <div class="muted">
+    Uses the trade site in your browser with your own login, at a slow pace that follows the site's rate limits.
+    Only stash tabs you set to <b>Public</b> can be read. Nothing is sent anywhere: the result is copied to your
+    clipboard for the app's "Import from Trade Site" button.<br><br>
+    Not affiliated with or endorsed by Grinding Gear Games. Unofficial: the trade site can change at any time.
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

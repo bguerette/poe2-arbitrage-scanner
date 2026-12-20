@@ -73,6 +73,24 @@ in December 2026:
 | Read the **PoE 2** Currency Stash Tab | `account:stashes` is documented as **PoE 1 only** | Opt-in switch for when GGG adds PoE 2 support (finds the `CurrencyStash` tab automatically, keeps the raw response). Until then, paste a screenshot: it is saved and diffed as your Currency Stash Tab |
 | Currency prices | Official Currency Exchange API: public, hourly history | Used as the preferred source |
 
+### Import your Currency Stash Tab from the trade site (recommended)
+
+GGG told PoeStash in December 2026 that PoE 2 stash endpoints "aren't planned
+on their API for now". Like PoeStash, this app works around that with a small
+**browser extension** (`browser-extension/` folder, included in both downloads)
+that reads your **public** stash tabs from the official trade site inside your
+own logged-in browser. The app never sees your password or session cookie.
+
+1. Chrome/Edge → `chrome://extensions` → turn on **Developer mode** →
+   **Load unpacked** → pick the `browser-extension` folder.
+2. In game, set your Currency Stash Tab to **Public**.
+3. While logged in at pathofexile.com, click the extension, enter your account
+   name (`Name#1234`) and league, and press **Read my public currency stash**.
+4. In the app press **Import from Trade Site**.
+
+This uses the trade site's undocumented API, so GGG could change or block it at
+any time. The screenshot scanner still works as a fallback.
+
 ---
 
 ## Windows 11 setup (step by step)
@@ -231,6 +249,8 @@ poe2_arbitrage/
 ├── secure_store.py      Windows DPAPI encryption for tokens
 ├── database.py          Local SQLite database (data/app.db)
 ├── sync_service.py      Market/stash sync, change detection, sync history
+├── trade_import.py      Reads the browser extension's stash export
+├── browser-extension/   Chrome/Edge extension: reads your public stash tabs on the trade site
 ├── stash_scanner.py     Automatic icon recognition, screen calibration + Tesseract OCR
 ├── templates/           Optional "Fix a misread icon" overrides (<currency-id>.png)
 ├── data/                Cache, settings, app.db and app.log (created automatically)

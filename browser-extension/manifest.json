@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "PoE2 Arbitrage Scanner - Stash Sync",
+  "version": "1.0.0",
+  "description": "Reads YOUR public PoE 2 currency stash tab from the official trade site (in your own logged-in browser) and copies it for the PoE2 Arbitrage Scanner app. Not affiliated with Grinding Gear Games.",
+  "action": {
+    "default_title": "PoE2 Arbitrage Stash Sync",
+    "default_popup": "popup.html"
+  },
+  "permissions": ["scripting", "storage", "clipboardWrite", "tabs"],
+  "host_permissions": ["https://www.pathofexile.com/*"]
+}

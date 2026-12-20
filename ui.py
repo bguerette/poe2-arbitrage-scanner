@@ -36,6 +36,7 @@ from database import Database
 from poe_account import (MANAGE_APPS_URL, AccountConfig, AuthError, NotConfigured, NotSupported, PoEAccount,
                          TokenExpired)
 from sync_service import SyncService
+from trade_import import ImportFormatError, parse_export
 
 try:
     from stash_scanner import (
@@ -507,6 +508,15 @@ class App(ctk.CTk):
         self.fix_btn = ctk.CTkButton(links, text="Fix a misread icon...", width=10,
                                      command=self._open_teacher, **link_opts)
         self.fix_btn.pack(side="right")
+
+        trade = ctk.CTkFrame(card, fg_color="transparent")
+        trade.pack(fill="x", padx=10, pady=(0, 2))
+        trade.grid_columnconfigure((0, 1), weight=1)
+        self.trade_btn = self._button(trade, "Import from Trade Site", self._import_trade_clipboard, height=28,
+                                      font=self.f_btn)
+        self.trade_btn.grid(row=0, column=0, sticky="ew", padx=2)
+        self._button(trade, "Extension setup...", self._open_extension_help, height=28,
+                     font=self.f_small).grid(row=0, column=1, sticky="ew", padx=2)
 
         row = ctk.CTkFrame(card, fg_color="transparent")
         row.pack(fill="x", padx=12, pady=(2, 10))
@@ -1253,7 +1263,7 @@ class App(ctk.CTk):
             return
         parts = []
         if st:
-            src = {"api": "account", "screenshot": "screenshot", "manual": "manual"}.get(st["source"], st["source"])
+            src = {"api": "account", "screenshot": "screenshot", "manual": "manual", "trade-site": "trade site"}.get(st["source"], st["source"])
             parts.append("Stash synced " + time.strftime("%H:%M", time.localtime(st["finished_at"])) + f" ({src})")
         else:
             parts.append("Stash not synced yet")
@@ -2123,6 +2133,90 @@ class App(ctk.CTk):
         if hits:
             self._schedule_stash_sync("screenshot", delay=300)
 
+    # -- trade-site import (browser extension) ------------------------------
+    def _import_trade_clipboard(self) -> None:
+        try:
+            text = self.clipboard_get()
+        except tk.TclError:
+            text = ""
+        if not (text or "").lstrip().startswith("{"):
+            path = filedialog.askopenfilename(
+                title="Open the stash file saved by the extension (or Cancel and copy it first)",
+                filetypes=[("JSON", "*.json"), ("All files", "*.*")])
+            if not path:
+                self.scan_status.configure(
+                    text="Nothing to import: click the PoE2 Stash Sync extension first, then this button.",
+                    text_color=AMBER)
+                return
+            try:
+                with open(path, encoding="utf-8") as f:
+                    text = f.read(5_000_001)
+            except OSError as exc:
+                self.scan_status.configure(text=f"Could not read file: {exc}", text_color=RED)
+                return
+        self._apply_trade_import(text)
+
+    def _apply_trade_import(self, text: str) -> None:
+        if self.snapshot is None:
+            return
+        try:
+            imp = parse_export(text, self._names_to_ids())
+        except ImportFormatError as exc:
+            self.scan_status.configure(text=str(exc), text_color=RED)
+            return
+        league = self.snapshot.league
+        if imp.league and imp.league.casefold() != league.casefold():
+            self.scan_status.configure(
+                text=f"That export is for league '{imp.league}', but the app is on '{league}'. "
+                     "Switch league in the top bar first.", text_color=AMBER)
+            return
+        if not imp.holdings:
+            msg = "No known currencies in that export."
+            if not imp.tabs:
+                msg += " Is your Currency Stash Tab set to Public on the trade site?"
+            self.scan_status.configure(text=msg, text_color=AMBER)
+            return
+        for cid in list(self.inventory):
+            if cid not in imp.holdings:
+                self._set_inventory_value(cid, 0)
+        for cid, qty in imp.holdings.items():
+            self._set_inventory_value(cid, qty)
+        self.hit_ids = set(imp.holdings)
+        self.uncertain_ids = set()
+        self._layout_inventory()
+        for cid in list(self.inv_rows):
+            self._style_inv_row(cid)
+        try:
+            diff = self.sync.save_holdings(league, imp.holdings, "trade-site", names=imp.names,
+                                           tab_id=imp.tab_id, tab_name=imp.tab_name, raw=imp.raw, meta=imp.meta)
+            change = diff["message"]
+        except Exception as exc:
+            change = f"not saved: {exc}"
+        when = time.strftime("%H:%M", time.localtime(imp.fetched_at)) if imp.fetched_at else "?"
+        msg = (f"Imported {len(imp.holdings)} currencies from {imp.tab_name} ({imp.account}, read {when}). "
+               f"{change}.")
+        if imp.unknown:
+            msg += f"\nNot priced/unknown: {', '.join(imp.unknown[:4])}{' ...' if len(imp.unknown) > 4 else ''}"
+        if imp.truncated:
+            msg += "\nThe trade site returned only part of your listings."
+        self.scan_status.configure(text=msg, text_color=GREEN)
+        self._refresh_sync_label()
+        self._schedule_recompute(50)
+        self._schedule_save()
+
+    def _open_extension_help(self) -> None:
+        ext = os.path.join(self.base_dir, "browser-extension")
+        self._open_help()
+        try:
+            self._help.show_tab("Trade-Site Import")
+        except Exception:
+            pass
+        if os.path.isdir(ext):
+            try:
+                os.startfile(ext)  # type: ignore[attr-defined]  # Windows: show the folder to load
+            except Exception:
+                pass
+
     def _open_teacher(self) -> None:
         if self.scanner is None or self.snapshot is None:
             return
@@ -2349,6 +2443,37 @@ Privacy / ToS: the app only analyses screenshots or clipboard images you
 give it. It never reads game memory, never hooks the game client, never
 automates or sends keyboard/mouse input to the game, and never uploads your
 screenshots anywhere.
+"""),
+    ("Trade-Site Import", """\
+IMPORT YOUR CURRENCY STASH FROM THE TRADE SITE (recommended)
+
+GGG's official API has no Path of Exile 2 stash access. Like PoeStash, this
+app reads your PUBLIC stash tabs from the official trade site, using a small
+browser extension that runs in YOUR logged-in browser. The app never sees
+your password or session cookie, and nothing is sent anywhere else.
+
+ONE-TIME SETUP (Chrome or Edge)
+  1. Open chrome://extensions (or edge://extensions).
+  2. Turn on "Developer mode" (top right).
+  3. Click "Load unpacked" and pick the "browser-extension" folder inside
+     this app's folder ("Extension setup..." opens it for you).
+  4. Pin "PoE2 Arbitrage Scanner - Stash Sync" to the toolbar.
+  5. In game, right-click your Currency Stash Tab > tick "Public".
+
+EACH TIME YOU WANT TO SYNC
+  1. Be logged in at www.pathofexile.com in that browser.
+  2. Click the extension, enter your account name (Name#1234) and league,
+     and press "Read my public currency stash". It goes slowly on purpose
+     (about 1.5 s per 10 stacks) to respect the trade site's limits.
+  3. Back in the app press "Import from Trade Site". The amounts replace
+     your inventory and are saved as a sync (new / removed / changed
+     currencies are shown).
+
+NOTES
+  - Unofficial: GGG doesn't document the trade site API and could change or
+    block it at any time. If it breaks, use the screenshot scanner.
+  - Only public tabs can be read, and the trade site returns at most 100
+    listings per search.
 """),
     ("Account & Stash", """\
 CONNECT PATH OF EXILE 2 ACCOUNT
@@ -2610,6 +2735,7 @@ class HelpDialog(ctk.CTkToplevel):
                               segmented_button_unselected_color=PANEL2,
                               segmented_button_unselected_hover_color="#2b2419", text_color=TEXT)
         tabs.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        self.tabs = tabs
         for title, body in HELP_TABS:
             tab = tabs.add(title)
             box = ctk.CTkTextbox(tab, fg_color=ENTRY_BG, text_color=TEXT, border_color=BORDER,
@@ -2627,6 +2753,9 @@ class HelpDialog(ctk.CTkToplevel):
             self.focus_force()
         except Exception:
             pass
+
+    def show_tab(self, name: str) -> None:
+        self.tabs.set(name)
 
 
 if __name__ == "__main__":  # convenience: python ui.py
