@@ -1,0 +1,22 @@
+# PoE2 Exchange Arbitrage Scanner
+
+A Windows desktop app that pulls Path of Exile 2 currency exchange prices from poe.ninja, finds profitable trade loops, and reads your Currency Stash Tab from a pasted screenshot. It only looks at screenshots you give it. It never reads game memory or automates anything.
+
+## Downloads
+
+### Option 1: Windows app (`...-windows-exe.zip`), no Python needed
+1. Download and unzip it anywhere.
+2. Open the `PoE2ArbitrageScanner` folder and run `PoE2ArbitrageScanner.exe`.
+3. The app isn't code-signed, so Windows may say **"Windows protected your PC"**. Click **More info**, then **Run anyway**.
+
+If **Smart App Control** is turned on on your PC, Windows blocks unsigned apps completely. Use Option 2 instead.
+
+### Option 2: Source version (`...-source.zip`), needs Python
+1. Install Python 3.12 from https://www.python.org/downloads/ and tick "Add python.exe to PATH" (or run `winget install Python.Python.3.12`).
+2. Unzip, then double-click `setup.bat` once.
+3. Double-click `run.bat` to start the app.
+
+This version works with Smart App Control on.
+
+## Using the stash scanner
+Open your Currency Stash Tab in game, take a screenshot, and paste it into the scanner. It downloads currency icons once and calibrates to your screen on its own. Slots it isn't sure about are highlighted orange for you to confirm. Reading stack numbers automatically is optional and needs [Tesseract OCR](https://github.com/UB-Mannheim/tesseract/wiki) installed. Without it you type the amounts.

@@ -1,13 +1,8 @@
 name: Build release
 
 on:
-  release:
-    types: [published]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag to attach the build to (e.g. v1.0.0)"
-        required: true
+  push:
+    tags: ["v*"]
 
 permissions:
   contents: write
@@ -16,7 +11,7 @@ jobs:
   build-windows:
     runs-on: windows-latest
     env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,8 +52,14 @@ jobs:
           Compress-Archive -Path dist\PoE2ArbitrageScanner -DestinationPath "PoE2ArbitrageScanner-$env:TAG-windows-exe.zip"
           git archive --format=zip --prefix="PoE2ArbitrageScanner-$env:TAG-source/" -o "PoE2ArbitrageScanner-$env:TAG-source.zip" HEAD
 
-      - name: Upload to release
+      - name: Publish release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload $env:TAG "PoE2ArbitrageScanner-$env:TAG-windows-exe.zip" "PoE2ArbitrageScanner-$env:TAG-source.zip" --clobber --repo $env:GITHUB_REPOSITORY
+        run: >
+          gh release create $env:TAG
+          "PoE2ArbitrageScanner-$env:TAG-windows-exe.zip"
+          "PoE2ArbitrageScanner-$env:TAG-source.zip"
+          --title "PoE2 Arbitrage Scanner $env:TAG"
+          --notes-file RELEASE_NOTES.md
+          --repo $env:GITHUB_REPOSITORY
