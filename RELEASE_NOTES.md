@@ -2,6 +2,12 @@
 
 A Windows desktop app that pulls Path of Exile 2 currency exchange prices from poe.ninja, finds profitable trade loops, and reads your Currency Stash Tab from a pasted screenshot. It only looks at screenshots you give it. It never reads game memory or automates anything.
 
+## What's new in 1.3
+
+- **Every currency-type item on poe.ninja**, not just orbs. Refresh Market Data now loads all of poe.ninja's PoE 2 exchange categories: Currency, Fragments, Runes, Essences, Soul Cores, Idols, Omens (Ritual), Abyss (bones), Expedition, Delirium, Breach, Uncut Gems, Lineage Support Gems, Verisium and Forgemarks. That's about 650 items in a live league, up from about 50. No gear is included.
+- Imports from the trade site now recognise omens, bones, runes and Greater/Perfect orbs, and they're valued in the Currency Overview and your total capital.
+- Pair data is fetched for the 30 most-traded items (up from 16), so the arbitrage search covers more of the market. A refresh now takes about 30 seconds.
+
 ## What's new in 1.2
 
 - **Import your Currency Stash Tab from the trade site.** A small Chrome/Edge extension (in the `browser-extension` folder) reads your **public** stash tabs from the official trade site, in your own logged-in browser. Then click **Import from Trade Site** in the app. GGG's API still has no PoE 2 stash access, so this follows the same approach as PoeStash. The app never sees your password or session cookie. It is unofficial, so GGG could change or block the trade site at any time. The screenshot scanner still works as a fallback.

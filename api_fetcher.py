@@ -43,6 +43,11 @@ import requests
 NINJA_BASE = "https://poe.ninja/poe2/api"
 USER_AGENT = "PoE2-Exchange-Arbitrage-Scanner/1.0 (desktop tool; manual refresh only)"
 CORE_IDS = ("divine", "exalted", "chaos")
+# Every poe.ninja PoE 2 exchange category (currency-style items only, no gear).
+EXCHANGE_TYPES = (
+    "Currency", "Fragments", "Runes", "Essences", "SoulCores", "Idols", "Ritual", "Abyss",
+    "Expedition", "Delirium", "Breach", "UncutGems", "LineageSupportGems", "Verisium", "Forgemarks",
+)
 FALLBACK_LEAGUES = [
     "Conquerors of Wraeclast",
     "HC Conquerors of Wraeclast",
@@ -180,12 +185,14 @@ class MarketFetcher:
         self,
         cache_dir: str,
         cooldown_s: int = 120,
-        detail_count: int = 16,
+        detail_count: int = 30,
         request_gap_s: float = 0.6,
         timeout_s: float = 15.0,
         icons_dir: Optional[str] = None,
         use_official: bool = True,
+        exchange_types: tuple = EXCHANGE_TYPES,
     ):
+        self.exchange_types = tuple(exchange_types) or ("Currency",)
         self.cache_dir = cache_dir
         self.use_official = use_official
         self.official = None
@@ -377,6 +384,8 @@ class MarketFetcher:
         missing = []
         for cid, cur in snap.currencies.items():
             url = cur.image or ""
+            if getattr(cur, "category", "Currency") not in ("Currency", ""):
+                continue  # the stash scanner only reads the Currency Stash Tab
             if not url.startswith(ICON_URL_PREFIX):
                 continue
             if not os.path.exists(os.path.join(self.icons_dir, icon_filename(cid, url))):
@@ -417,26 +426,47 @@ class MarketFetcher:
             notes.append(f"League list unavailable ({exc})")
         time.sleep(self.request_gap_s)
 
-        say(f"Fetching currency index for '{league}' ...")
-        ov = self._get("/economy/exchange/current/overview", league=league, type="Currency")
-        items = {it.get("id"): it for it in ov.get("items", []) if it.get("id")}
-        reference = (ov.get("core") or {}).get("primary", "divine")
-
         currencies: dict = {}
-        lines = ov.get("lines", [])
-        for line in lines:
-            cid, val = line.get("id"), line.get("primaryValue")
-            if not cid or not val or val <= 0:
+        items: dict = {}
+        lines: list = []
+        reference = "divine"
+        for ti, etype in enumerate(self.exchange_types, 1):
+            say(f"Fetching {etype} prices ({ti}/{len(self.exchange_types)}) for '{league}' ...")
+            try:
+                if ti > 1:
+                    time.sleep(self.request_gap_s)
+                ov = self._get("/economy/exchange/current/overview", league=league, type=etype)
+            except RateLimited as exc:
+                notes.append(f"Stopped category fetching early: {exc}")
+                break
+            except Exception as exc:
+                if etype == "Currency":
+                    raise
+                notes.append(f"No {etype} data: {exc}")
                 continue
-            it = items.get(cid, {})
-            currencies[cid] = Currency(
-                id=cid,
-                name=it.get("name") or cid.replace("-", " ").title(),
-                value=float(val),
-                volume=float(line.get("volumePrimaryValue") or 0.0),
-                category=it.get("category", "Currency"),
-                image=it.get("image") or "",
-            )
+            primary = (ov.get("core") or {}).get("primary", "divine")
+            if etype == "Currency":
+                reference = primary
+            elif primary != reference:
+                notes.append(f"Skipped {etype}: priced in {primary}, not {reference}")
+                continue
+            for it in ov.get("items", []):
+                if it.get("id"):
+                    items.setdefault(it["id"], it)
+            for line in ov.get("lines", []):
+                cid, val = line.get("id"), line.get("primaryValue")
+                if not cid or not val or val <= 0 or cid in currencies:
+                    continue
+                it = items.get(cid, {})
+                currencies[cid] = Currency(
+                    id=cid,
+                    name=it.get("name") or cid.replace("-", " ").title(),
+                    value=float(val),
+                    volume=float(line.get("volumePrimaryValue") or 0.0),
+                    category=etype,
+                    image=it.get("image") or "",
+                )
+                lines.append(line)
         if not currencies:
             raise ValueError(f"no currency data returned for league '{league}' (check the league name)")
 
@@ -482,7 +512,8 @@ class MarketFetcher:
 
         notes.insert(
             0,
-            f"Live poe.ninja data: {len(currencies)} currencies, {len(pairs)} pair quotes "
+            f"Live poe.ninja data: {len(currencies)} items in {len({c.category for c in currencies.values()})} "
+            f"categories, {len(pairs)} pair quotes "
             f"({len(detailed)} with direct pair data). Rates are recent averages - always confirm "
             "the live order book in Alva's Currency Exchange.",
         )

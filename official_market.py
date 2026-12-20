@@ -49,7 +49,7 @@ import requests
 
 CX_BASE = "https://web.poecdn.com/api/currency-exchange/poe2"
 APP_NAME = "poe2-arbitrage-scanner"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 CONTACT = "https://github.com/bguerette/poe2-arbitrage-scanner"
 USER_AGENT = f"OAuth {APP_NAME}/{APP_VERSION} (contact: {CONTACT})"
 PUBLISH_DELAY_S = 6 * 60          # a closed hour appears a few minutes later

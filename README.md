@@ -8,6 +8,9 @@ own from a **stash screenshot**, so loops can be sized to your actual capital.
 
 Main features:
 
+- **Every currency-type item:** all poe.ninja PoE 2 exchange categories (currency,
+  fragments, runes, essences, soul cores, idols, omens, bones, expedition,
+  delirium, breach, uncut/lineage gems, verisium, forgemarks). No gear.
 - **Market data:** official GGG hourly exchange digests (lowest/highest ratio,
   volume and order-book stock per market) plus poe.ninja pair rates. Manual
   refresh (120 s cooldown) or *Auto-refresh hourly* when a new official hour is
