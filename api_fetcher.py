@@ -89,8 +89,18 @@ class PairRate:
     quote: str              # currency you RECEIVE
     rate: float             # units of `quote` received per 1 unit of `base`
     volume: float = 0.0     # pair volume in reference-unit value
-    source: str = "pair"    # "pair" (direct pair data) | "index" | "mock"
+    source: str = "pair"    # "official" | "pair" (poe.ninja direct pair) | "index" | "mock"
     explicit: bool = True   # False if this direction was inferred as 1/rate
+    best_rate: float = 0.0  # best rate seen (official band); 0 = unknown
+    depth: float = 0.0      # conservative stock of `quote` on the book; 0 = unknown
+    observed_at: float = 0.0  # unix time the rate was observed (0 = snapshot time)
+    give_volume: float = 0.0  # units of `base` traded in the window; 0 = unknown
+
+    @property
+    def spread_pct(self) -> float:
+        if self.best_rate and self.best_rate > 0 and self.rate > 0:
+            return max(0.0, (1.0 - self.rate / self.best_rate) * 100.0)
+        return 0.0
 
 
 @dataclass
@@ -137,12 +147,15 @@ class MarketSnapshot:
         return cls(
             league=d["league"],
             currencies={k: Currency(**v) for k, v in d["currencies"].items()},
-            pairs=[PairRate(**p) for p in d["pairs"]],
+            pairs=[PairRate(**{k: v for k, v in p.items() if k in _PAIR_FIELDS}) for p in d["pairs"]],
             source=d.get("source", "cache"),
             fetched_at=float(d.get("fetched_at", 0)),
             notes=list(d.get("notes", [])),
             reference=d.get("reference", "divine"),
         )
+
+
+_PAIR_FIELDS = set(PairRate.__dataclass_fields__)
 
 
 class CooldownActive(Exception):
@@ -171,8 +184,17 @@ class MarketFetcher:
         request_gap_s: float = 0.6,
         timeout_s: float = 15.0,
         icons_dir: Optional[str] = None,
+        use_official: bool = True,
     ):
         self.cache_dir = cache_dir
+        self.use_official = use_official
+        self.official = None
+        self.last_official = None   # OfficialDigest of the last refresh
+        try:
+            from official_market import OfficialMarketClient
+            self.official = OfficialMarketClient(cache_dir)
+        except Exception:  # pragma: no cover - module always ships
+            self.official = None
         os.makedirs(cache_dir, exist_ok=True)
         self.icons_dir = icons_dir
         if icons_dir:
@@ -258,6 +280,7 @@ class MarketFetcher:
         notes: list = []
         try:
             snap = self._fetch_live(league, progress, notes)
+            self.attach_official(snap, progress)
             self._save_cache(snap)
             if self.icons_dir:
                 self.download_icons(snap, progress)
@@ -271,6 +294,52 @@ class MarketFetcher:
             mock = build_mock_snapshot(league)
             mock.notes = notes + ["API unreachable and no cache: showing built-in DEMO data."]
             return mock
+
+    # -- official GGG exchange data ---------------------------------------------
+    def attach_official(self, snap: MarketSnapshot, progress: ProgressFn = None) -> int:
+        """Add conservative official Currency Exchange quotes to `snap`.
+
+        Only currencies poe.ninja also knows are used (names, icons and index
+        values come from there).  Returns the number of quotes added.
+        """
+        if not (self.use_official and self.official):
+            return 0
+        from official_market import OfficialUnavailable
+        try:
+            dig = self.official.latest_digest(snap.league, progress)
+        except OfficialUnavailable as exc:
+            snap.notes.append(f"Official exchange data unavailable: {exc}")
+            return 0
+        except Exception as exc:
+            snap.notes.append(f"Official exchange data unavailable: {exc}")
+            return 0
+        self.last_official = dig
+        added = 0
+        unknown = set()
+        observed = float(dig.closes_at)
+        for q in dig.quotes:
+            if q.give not in snap.currencies or q.get not in snap.currencies:
+                unknown.update(c for c in (q.give, q.get) if c not in snap.currencies)
+                continue
+            give_cur = snap.currencies[q.give]
+            vol_value = q.give_volume * give_cur.value  # Divine-value traded
+            snap.pairs.append(PairRate(
+                q.give, q.get, q.worst_rate, vol_value, "official", True,
+                best_rate=q.best_rate, depth=q.depth_get, observed_at=observed,
+                give_volume=q.give_volume,
+            ))
+            added += 1
+        hour_txt = time.strftime("%H:00", time.localtime(dig.hour))
+        snap.notes.insert(1 if snap.notes else 0,
+                          f"Official GGG exchange: {added} directional quotes from the {hour_txt} hour "
+                          "(worst observed price used on every hop).")
+        if unknown:
+            snap.notes.append(f"{len(unknown)} official currency id(s) not in poe.ninja's list were skipped.")
+        try:
+            self.official.prune()
+        except Exception:
+            pass
+        return added
 
     # -- currency icons for the stash scanner ----------------------------------
     def ensure_icons(self, snap: MarketSnapshot, progress: ProgressFn = None) -> int:
@@ -396,7 +465,8 @@ class MarketFetcher:
                 q, r = p.get("id"), p.get("rate")
                 if q in currencies and r and r > 0:
                     pairs.append(
-                        PairRate(cid, q, float(r), float(p.get("volumePrimaryValue") or 0.0), "pair", True)
+                        PairRate(cid, q, float(r), float(p.get("volumePrimaryValue") or 0.0), "pair", True,
+                                 observed_at=time.time())
                     )
             detailed.add(cid)
 

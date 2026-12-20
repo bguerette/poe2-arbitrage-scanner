@@ -2,6 +2,15 @@
 
 A Windows desktop app that pulls Path of Exile 2 currency exchange prices from poe.ninja, finds profitable trade loops, and reads your Currency Stash Tab from a pasted screenshot. It only looks at screenshots you give it. It never reads game memory or automates anything.
 
+## What's new in 1.1
+
+- **Official GGG Currency Exchange data** is now the preferred price source. Every hop uses the worse side of the hour's observed price band, so loops already include the buy/sell spread.
+- **New arbitrage dashboard** with 2-Way, 3-Way and Multi-hop tabs plus a **Currency Overview**. Each loop shows net ROI, net and gross profit, costs, minimum investment, liquidity, book depth, confidence, status, data age and source.
+- **Personal stash**: each loop says whether you can afford it, how much more you'd need, or that liquidity is too thin. The simulator shows every step and what you'd hold afterwards.
+- **Filters**: min ROI, min net profit, min liquidity, max data age, friction, currency, price source and status.
+- **Auto-refresh hourly**, and a local database that stores prices, official price history, opportunities, your stash and sync history.
+- **Connect Path of Exile 2 Account** (official OAuth sign-in). GGG's stash API is still PoE 1 only, and GGG isn't issuing new app client ids right now, so the screenshot scanner remains the way to import your Currency Stash Tab. See the README.
+
 ## Downloads
 
 ### Option 1: Windows app (`...-windows-exe.zip`), no Python needed

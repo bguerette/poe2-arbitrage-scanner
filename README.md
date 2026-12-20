@@ -1,17 +1,30 @@
 # PoE 2 Currency Exchange Arbitrage Scanner
 
 A Windows desktop app (Python + CustomTkinter) that looks for **2-way and 3-way
-arbitrage loops** in the Path of Exile 2 currency exchange, using public market
-data from [poe.ninja](https://poe.ninja/poe2/economy). It can also read the
-currency you own from a **stash screenshot**, so loops can be sized to your
-actual capital.
+arbitrage loops** in the Path of Exile 2 currency exchange, using GGG's
+**official Currency Exchange data** plus community data from
+[poe.ninja](https://poe.ninja/poe2/economy). It can also read the currency you
+own from a **stash screenshot**, so loops can be sized to your actual capital.
 
 Main features:
 
-- **Market scan:** you refresh manually (120 s cooldown between refreshes).
-  When the API can't be reached it falls back to cached or built-in demo data.
-- **Arbitrage finder:** finds 2-way and 3-way loops and ranks them by ROI. Each
-  trade's ROI includes a spread haircut that you can adjust.
+- **Market data:** official GGG hourly exchange digests (lowest/highest ratio,
+  volume and order-book stock per market) plus poe.ninja pair rates. Manual
+  refresh (120 s cooldown) or *Auto-refresh hourly* when a new official hour is
+  published. Falls back to cached data (or clearly-marked demo data) offline.
+- **Arbitrage dashboard:** tabs for 2-Way, 3-Way and Multi-hop loops plus a
+  Currency Overview. Graph search over all currency pairs; each loop shows
+  net ROI, net and gross profit, costs, minimum investment, liquidity, book
+  depth, confidence, data age, source and whether *you* can afford it.
+- **Realistic pricing:** official data always uses the worse side of the
+  observed bid/ask band; community data gets a spread haircut; optional
+  friction and gold fees; whole-number rounding; stale or unrealistic quotes
+  are rejected; one pair never mixes data sources.
+- **Account connection:** official Path of Exile OAuth (PKCE) sign-in in your
+  browser, tokens encrypted with Windows DPAPI. See the limits below.
+- **Local database** (`data/app.db`, SQLite): accounts, encrypted tokens, stash
+  tabs, holdings, prices, exchange rates, official price history, detected
+  opportunities and sync history.
 - **Capital** in Exalted, Chaos or Divine Orbs.
 - **Loop sizing:**
   - *Clean whole-number loop:* the smallest whole-unit amounts that run the loop.
@@ -34,13 +47,31 @@ The app is designed to stay inside the Path of Exile Terms of Use:
 - It **does not sniff packets** or watch the game's network traffic.
 - It **does not automate input.** No clicks, keypresses, macros or bots.
 - It **does not send whispers** or trade messages for you.
-- Its only online data is **public aggregator data from poe.ninja**. It downloads
-  market data only when you press Refresh, and the cooldown limits how often.
+- Its online data is **GGG's public Currency Exchange API** and **public
+  aggregator data from poe.ninja**. It downloads market data only when you
+  press Refresh (or once per new hour with Auto-refresh), follows GGG's
+  User-Agent and rate-limit rules, and caches closed hours forever.
+- Account sign-in (optional) uses GGG's official OAuth page. The app never
+  sees your password.
   The official currency icons are downloaded once from poe.ninja's public image
   server (on the first stash scan or refresh) and cached locally.
 - It only looks at **screenshots you give it**. It doesn't capture your screen.
 
 You make every trade yourself, by hand, in Alva's Currency Exchange in game.
+
+---
+
+## Path of Exile 2 account and stash: what's possible today
+
+Checked against GGG's [developer docs](https://www.pathofexile.com/developer/docs)
+in December 2026:
+
+| Feature | Official API status | What the app does |
+|---|---|---|
+| Sign in with your PoE account | OAuth 2.1 with PKCE for desktop ("public") clients, loopback redirect | **Connect Path of Exile 2 Account** button: browser sign-in, scopes `account:profile` + `account:leagues`, encrypted tokens, auto refresh, disconnect/reconnect, expiry handling |
+| Client id for this app | GGG issues one per registered app; their page currently says *"We are currently unable to process new applications."* | Client id + redirect are settings in the account dialog; without one the app explains why it can't connect instead of faking it |
+| Read the **PoE 2** Currency Stash Tab | `account:stashes` is documented as **PoE 1 only** | Opt-in switch for when GGG adds PoE 2 support (finds the `CurrencyStash` tab automatically, keeps the raw response). Until then, paste a screenshot: it is saved and diffed as your Currency Stash Tab |
+| Currency prices | Official Currency Exchange API: public, hourly history | Used as the preferred source |
 
 ---
 
@@ -133,17 +164,24 @@ correct name. It is saved in `templates\` as `<currency-id>.png` (see
 
 ## Reading the results
 
-- **ROI** is the profit of the whole loop after the **per-trade spread
-  haircut** setting is applied to every trade. Raise the haircut to be more
-  conservative.
-- **Rates are recent averages from poe.ninja, not live bids or asks.** Before
+- **How loops are found:** currencies are graph nodes and rates are directed
+  edges. For a cycle with rates r1, r2, r3 the app computes R = r1 × r2 × r3;
+  R > 1 is only a *theoretical* opportunity. A loop is listed only if, after
+  spread, friction, gold fees and whole-number rounding, the plan still ends
+  with more of the start currency.
+- **Net ROI** is net profit divided by the starting investment.
+- **Official data** gives each market's lowest and highest ratio for the hour.
+  The app always uses the worse one for your direction, so a single pair's
+  buy/sell spread is built in and a round trip on one official pair never
+  looks profitable. **Community data** (poe.ninja averages) gets the
+  *Spread % (community)* haircut on every trade.
+- **Confidence** (High/Medium/Low) combines data source, age, volume and
+  spread. **Status** says whether you can afford a loop now, how much of the
+  start currency you'd need, or whether its liquidity is too thin.
+- **Rates are published market history, not a live order book.** Before
   trading, always check the current order book in **Alva's Currency
   Exchange**. An opportunity may already be gone, or it may be smaller than
   shown.
-- **2-way vs 3-way loops:** a 2-way loop (A → B → A) needs separate buy and
-  sell prices for the same pair. poe.ninja publishes one average rate per pair,
-  so live results are mostly **3-way / N-way** loops (for example
-  Chaos → Exalted → Divine → Chaos). Demo data includes a 2-way example.
 - **Clean whole-number loop:** the currency exchange trades whole units, so
   this shows the smallest whole-number amounts that make the loop work.
 - **Capital-capped loop:** the same loop, scaled to the most your capital
@@ -187,10 +225,15 @@ poe2_arbitrage/
 ├── main.py              Entry point: dependency check, logging, starts the UI
 ├── ui.py                CustomTkinter interface (tabs, tables, help modal)
 ├── api_fetcher.py       poe.ninja fetching, cooldown, cache, demo data
-├── arbitrage_engine.py  Loop detection, ROI, whole-number/capital sizing, fees
+├── official_market.py   GGG's official Currency Exchange API (hourly digests)
+├── arbitrage_engine.py  Graph loop detection, bid/ask, liquidity, sizing, fees, confidence
+├── poe_account.py       Official Path of Exile OAuth (PKCE) + stash API client
+├── secure_store.py      Windows DPAPI encryption for tokens
+├── database.py          Local SQLite database (data/app.db)
+├── sync_service.py      Market/stash sync, change detection, sync history
 ├── stash_scanner.py     Automatic icon recognition, screen calibration + Tesseract OCR
 ├── templates/           Optional "Fix a misread icon" overrides (<currency-id>.png)
-├── data/                Cache, settings and app.log (created automatically)
+├── data/                Cache, settings, app.db and app.log (created automatically)
 │   ├── icons/           Currency icons cached from poe.ninja's CDN
 │   └── scanner_profile/ Your saved screen calibration profile
 ├── tests/               Unit tests

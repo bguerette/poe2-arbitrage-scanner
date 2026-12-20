@@ -49,8 +49,18 @@ from dataclasses import dataclass
 from itertools import combinations
 from typing import Optional
 
+import time
+
 CORE_IDS = ("divine", "exalted", "chaos")
-_SOURCE_RANK = {"pair": 2, "mock": 2, "index": 1}
+_SOURCE_RANK = {"official": 3, "pair": 2, "mock": 2, "index": 1}
+# How much each data source is trusted when scoring confidence (0..1).
+_SOURCE_TRUST = {"official": 1.0, "pair": 0.75, "mock": 0.5, "index": 0.3}
+SOURCE_LABELS = {
+    "official": "Official GGG exchange (hourly, worst observed price)",
+    "pair": "Community: poe.ninja direct pair (recent average)",
+    "index": "Estimated: poe.ninja index-implied rate",
+    "mock": "DEMO data (not real prices)",
+}
 _START_PREF = {"exalted": 3, "divine": 2, "chaos": 1}
 _MAX_NWAY_CYCLES = 8
 _MAX_NWAY_ATTEMPTS = 40
@@ -76,6 +86,15 @@ class EngineSettings:
     liquidity_share_pct: float = 5.0  # max share of a pair's volume per step (0 = off)
     cap_mode: str = "stock"           # "stock" | "capital"
     max_clean_iters: int = 50000
+    # -- data quality ---------------------------------------------------------
+    source_mode: str = "best"         # "best" (official preferred) | "official" | "community"
+    max_age_min: float = 240.0        # reject quotes older than this (0 = off)
+    max_roi_pct: float = 60.0         # loops above this are treated as bad data (0 = off)
+    friction_pct: float = 0.0         # extra cost per trade on every hop (slippage)
+    min_net_profit_ex: float = 0.0    # hide loops whose best plan nets less (Exalted)
+    min_liquidity: float = 0.0        # hide loops whose thinnest hop trades less (Div value)
+    currency_filter: tuple = ()       # only loops that touch one of these ids
+    now: float = 0.0                  # clock override for tests (0 = time.time())
 
 
 @dataclass
@@ -83,9 +102,19 @@ class Edge:
     src: str
     dst: str
     raw_rate: float
-    rate: float          # raw_rate * (1 - spread)
+    rate: float          # net rate after spread haircut and friction
     volume: float
     source: str
+    best_rate: float = 0.0     # best rate seen (official band)
+    depth: float = 0.0         # stock of dst on the book (0 = unknown)
+    observed_at: float = 0.0   # when the rate was observed
+    gross_rate: float = 0.0    # quoted rate before spread haircut and friction
+
+    @property
+    def spread_pct(self) -> float:
+        if self.best_rate > 0 and self.raw_rate > 0:
+            return max(0.0, (1.0 - self.raw_rate / self.best_rate) * 100.0)
+        return 0.0
 
 
 @dataclass
@@ -107,6 +136,14 @@ class LoopPlan:
     gold_ex: float
     net_ex: float
     limited_by: str = ""
+    gross_end_qty: int = 0        # end quantity at gross (pre-friction) rates
+    gross_profit_ex: float = 0.0
+    cost_ex: float = 0.0          # friction + gold, valued in Exalted
+    start_ex: float = 0.0         # value of the starting investment (Exalted)
+
+    @property
+    def roi_pct(self) -> float:
+        return (self.net_ex / self.start_ex * 100.0) if self.start_ex > 0 else 0.0
 
 
 @dataclass
@@ -117,6 +154,39 @@ class ArbLoop:
     clean: Optional[LoopPlan] = None
     capped: Optional[LoopPlan] = None
     capped_note: str = ""
+    gross_multiplier: float = 0.0
+    confidence: float = 0.0
+    status: str = ""              # "affordable" | "needs currency" | "thin liquidity" | "unprofitable"
+    need_qty: int = 0             # extra start currency needed for the minimum plan
+    observed_at: float = 0.0      # oldest quote in the loop
+
+    @property
+    def confidence_label(self) -> str:
+        if self.confidence >= 0.7:
+            return "High"
+        if self.confidence >= 0.4:
+            return "Medium"
+        return "Low"
+
+    @property
+    def sources(self) -> list:
+        return sorted({e.source for e in self.edges})
+
+    @property
+    def min_depth(self) -> float:
+        d = [e.depth for e in self.edges if e.depth > 0]
+        return min(d) if d else 0.0
+
+    def remaining_after(self, inventory: dict, plan: Optional["LoopPlan"] = None) -> dict:
+        """Holdings after running `plan` (default: capped, else clean) once."""
+        plan = plan or self.capped or self.clean
+        inv = {k: int(v or 0) for k, v in (inventory or {}).items()}
+        if plan is None:
+            return inv
+        for s in plan.steps:
+            inv[s.give_id] = inv.get(s.give_id, 0) - s.give_qty
+            inv[s.get_id] = inv.get(s.get_id, 0) + s.get_qty
+        return inv
 
     @property
     def start(self) -> str:
@@ -187,16 +257,38 @@ class ArbitrageEngine:
         self.snap = snapshot
         self.settings = settings or EngineSettings()
         self.spread = max(0.0, min(0.99, float(self.settings.spread_pct) / 100.0))
+        self.friction = max(0.0, min(0.99, float(self.settings.friction_pct) / 100.0))
+        self.now = float(self.settings.now or time.time())
+        self.rejected: dict = defaultdict(int)   # reason -> count (shown in the UI)
         self.graph: dict = self._build_graph()
         self.nodes: list = self._pick_nodes()
 
     # -- graph ---------------------------------------------------------------
-    def _build_graph(self) -> dict:
-        cur = self.snap.currencies
-        best: dict = {}  # (src, dst) -> (priority_key, Edge)
+    def _allowed_source(self, source: str) -> bool:
+        mode = self.settings.source_mode
+        if mode == "official":
+            return source == "official"
+        if mode == "community":
+            return source != "official"
+        return True
 
-        def offer(src, dst, raw, volume, source, explicit):
+    def _build_graph(self) -> dict:
+        """One edge per direction; one data source per currency pair.
+
+        Mixing sources inside one pair (e.g. official A->B with a poe.ninja
+        average for B->A) would invent round-trip profits, so for every
+        unordered pair only quotes from its most trusted source are kept.
+        """
+        cur = self.snap.currencies
+        st = self.settings
+        snap_time = float(getattr(self.snap, "fetched_at", 0) or 0)
+        offers = []  # (src, dst, raw, volume, source, explicit, best, depth, observed)
+
+        def offer(src, dst, raw, volume, source, explicit, best=0.0, depth=0.0, observed=0.0):
             if src == dst or src not in cur or dst not in cur or not _finite_pos(raw):
+                self.rejected["incomplete quote"] += 1
+                return
+            if not self._allowed_source(source):
                 return
             try:
                 volume = float(volume or 0.0)
@@ -204,25 +296,53 @@ class ArbitrageEngine:
                 volume = 0.0
             if not math.isfinite(volume):
                 volume = 0.0
-            prio = (_SOURCE_RANK.get(source, 0), 1 if explicit else 0, -raw)
-            old = best.get((src, dst))
-            if old is None or prio > old[0]:
-                edge = Edge(src, dst, raw, raw * (1.0 - self.spread), volume, source)
-                best[(src, dst)] = (prio, edge)
+            offers.append((src, dst, raw, volume, source, explicit,
+                           best if _finite_pos(best) else 0.0,
+                           depth if _finite_pos(depth) else 0.0,
+                           observed or snap_time))
 
         for p in self.snap.pairs:
             try:
                 rate = float(p.rate)
             except (TypeError, ValueError):
+                self.rejected["incomplete quote"] += 1
                 continue
             if not _finite_pos(rate):
+                self.rejected["incomplete quote"] += 1
                 continue
-            offer(p.base, p.quote, rate, p.volume, p.source, bool(p.explicit))
-            offer(p.quote, p.base, 1.0 / rate, p.volume, p.source, False)
+            best_r = float(getattr(p, "best_rate", 0) or 0)
+            depth = float(getattr(p, "depth", 0) or 0)
+            obs = float(getattr(p, "observed_at", 0) or 0)
+            offer(p.base, p.quote, rate, p.volume, p.source, bool(p.explicit), best_r, depth, obs)
+            if p.source != "official":   # official data already lists both directions
+                offer(p.quote, p.base, 1.0 / rate, p.volume, p.source, False, 0.0, 0.0, obs)
+
+        # most trusted source per unordered pair
+        pair_rank: dict = {}
+        for o in offers:
+            k = frozenset((o[0], o[1]))
+            pair_rank[k] = max(pair_rank.get(k, 0), _SOURCE_RANK.get(o[4], 0))
+
+        max_age = float(st.max_age_min or 0) * 60.0
+        best: dict = {}  # (src, dst) -> (priority, Edge)
+        for src, dst, raw, volume, source, explicit, best_r, depth, obs in offers:
+            if _SOURCE_RANK.get(source, 0) != pair_rank[frozenset((src, dst))]:
+                continue
+            if max_age > 0 and obs > 0 and self.now - obs > max_age:
+                self.rejected["stale price"] += 1
+                continue
+            prio = (1 if explicit else 0, -raw)   # explicit first, then the LOWER (conservative) rate
+            old = best.get((src, dst))
+            if old is None or prio > old[0]:
+                haircut = 0.0 if source == "official" else self.spread  # official is already worst-case
+                net = raw * (1.0 - haircut) * (1.0 - self.friction)
+                edge = Edge(src, dst, raw, net, volume, source, best_r, depth, obs, raw)
+                best[(src, dst)] = (prio, edge)
 
         graph: dict = defaultdict(dict)
         for (src, dst), (_, edge) in best.items():
-            if edge.volume < self.settings.min_volume:
+            if edge.volume < st.min_volume:
+                self.rejected["low volume"] += 1
                 continue
             graph[src][dst] = edge
         return dict(graph)
@@ -249,7 +369,12 @@ class ArbitrageEngine:
             m *= e.rate
         if not math.isfinite(m):
             return None
-        return ArbLoop(kind, edges, m)
+        g = 1.0
+        for e in edges:
+            g *= e.gross_rate or e.rate
+        lp = ArbLoop(kind, edges, m, gross_multiplier=g)
+        lp.observed_at = min((e.observed_at for e in edges if e.observed_at), default=0.0)
+        return lp
 
     def _find_2way(self) -> list:
         out = []
@@ -366,7 +491,7 @@ class ArbitrageEngine:
             qty = got
         return steps
 
-    def _make_plan(self, steps: list, limited_by: str = "") -> LoopPlan:
+    def _make_plan(self, steps: list, limited_by: str = "", edges: Optional[list] = None) -> LoopPlan:
         snap, st = self.snap, self.settings
         start_qty = steps[0].give_qty
         end_qty = steps[-1].get_qty
@@ -382,6 +507,16 @@ class ArbitrageEngine:
                     traded_div += s.give_qty * vd
             gold = len(steps) * float(st.gold_per_trade) + traded_div * float(st.gold_per_div)
             gold_ex = gold / st.gold_per_exalt if st.gold_per_exalt > 0 else 0.0
+        # gross = same start quantity at pre-friction rates (whole units)
+        gross_end = start_qty
+        if edges:
+            q = start_qty
+            for e in edges:
+                q = int(math.floor(q * (e.gross_rate or e.rate) + 1e-9))
+            gross_end = max(q, end_qty)
+        else:
+            gross_end = end_qty
+        gross_profit_ex = (gross_end - start_qty) * v_ex if v_ex is not None else 0.0
         return LoopPlan(
             steps=steps,
             start_qty=start_qty,
@@ -392,6 +527,10 @@ class ArbitrageEngine:
             gold_ex=gold_ex,
             net_ex=profit_ex - gold_ex,
             limited_by=limited_by,
+            gross_end_qty=gross_end,
+            gross_profit_ex=gross_profit_ex,
+            cost_ex=max(0.0, gross_profit_ex - profit_ex) + gold_ex,
+            start_ex=start_qty * v_ex if v_ex is not None else 0.0,
         )
 
     def _clean_plan(self, loop: ArbLoop) -> Optional[LoopPlan]:
@@ -402,7 +541,7 @@ class ArbitrageEngine:
         for s in range(s0, s0 + max(1, int(self.settings.max_clean_iters))):
             steps = self._simulate(loop.edges, s)
             if steps and steps[-1].get_qty > s:
-                return self._make_plan(steps, "")
+                return self._make_plan(steps, "", loop.edges)
         return None
 
     def _available(self, start: str, inventory: dict) -> int:
@@ -442,6 +581,10 @@ class ArbitrageEngine:
                     continue
                 lim = int(math.floor(share * e.volume / (s.give_qty * c.value) + 1e-9))
                 k_liq = lim if k_liq is None else min(k_liq, lim)
+        for s, e in zip(clean.steps, loop.edges):
+            if e.depth > 0 and s.get_qty > 0:  # can't receive more than the book holds
+                lim = int(math.floor(e.depth / s.get_qty + 1e-9))
+                k_liq = lim if k_liq is None else min(k_liq, lim)
         if k_liq is None or k_cap <= k_liq:
             k, limited_by = k_cap, "capital"
         else:
@@ -454,10 +597,42 @@ class ArbitrageEngine:
                 loop.capped_note = "pair liquidity too thin"
             return
         steps = [TradeStep(s.give_id, s.give_qty * k, s.get_id, s.get_qty * k) for s in clean.steps]
-        loop.capped = self._make_plan(steps, limited_by)
+        loop.capped = self._make_plan(steps, limited_by, loop.edges)
         loop.capped_note = ""
 
     # -- public API -------------------------------------------------------------
+    def _confidence(self, loop: ArbLoop) -> float:
+        scores = []
+        for e in loop.edges:
+            trust = _SOURCE_TRUST.get(e.source, 0.3)
+            age_h = max(0.0, (self.now - e.observed_at) / 3600.0) if e.observed_at else 1.0
+            age_f = 1.0 if age_h <= 2 else max(0.3, 1.0 - (age_h - 2) * 0.1)
+            vol_f = min(1.0, 0.4 + 0.6 * math.log10(1 + e.volume) / 3.0) if e.volume > 0 else 0.3
+            spr_f = 1.0 if e.spread_pct <= 5 else max(0.4, 1.0 - (e.spread_pct - 5) / 50.0)
+            scores.append(trust * age_f * vol_f * spr_f)
+        if not scores:
+            return 0.0
+        conf = min(scores)
+        if len({e.source for e in loop.edges}) > 1:
+            conf *= 0.8   # different sources cover different time windows
+        return conf
+
+    def _classify(self, loop: ArbLoop, inventory: dict) -> None:
+        if loop.clean is None or loop.clean.net_ex <= 0:
+            loop.status = "unprofitable"
+            return
+        have = self._available(loop.start, inventory)
+        if loop.capped is not None:
+            loop.status = "affordable"
+        elif loop.capped_note == "pair liquidity too thin":
+            loop.status = "thin liquidity"
+        else:
+            loop.status = "needs currency"
+            loop.need_qty = max(0, loop.clean.start_qty - have)
+        if loop.status == "affordable" and self.settings.min_liquidity > 0 \
+                and loop.min_volume < self.settings.min_liquidity:
+            loop.status = "thin liquidity"
+
     def find_loops(self, inventory: Optional[dict] = None) -> list:
         inventory = dict(inventory or {})
         st = self.settings
@@ -469,18 +644,35 @@ class ArbitrageEngine:
         if st.include_nway:
             candidates += self._find_nway()
 
+        wanted = set(st.currency_filter or ())
         loops = []
         seen: set = set()
         for lp in candidates:
             if lp.roi_pct < st.min_roi_pct:
                 continue
+            if st.max_roi_pct and lp.roi_pct > st.max_roi_pct:
+                self.rejected["unrealistic ratio"] += 1
+                continue
             norm = _normalize_cycle([e.src for e in lp.edges])
             if norm in seen:
                 continue
             seen.add(norm)
+            if wanted and not wanted.intersection(norm):
+                continue
             self._rotate(lp, inventory)
             lp.clean = self._clean_plan(lp)
+            if lp.clean is None:
+                self.rejected["rounding removes profit"] += 1
+                continue
+            if lp.clean.net_ex <= 0:
+                self.rejected["fees remove profit"] += 1
+                continue
             self._capped_plan(lp, inventory)
+            best_net = (lp.capped or lp.clean).net_ex
+            if st.min_net_profit_ex > 0 and best_net < st.min_net_profit_ex:
+                continue
+            lp.confidence = self._confidence(lp)
+            self._classify(lp, inventory)
             loops.append(lp)
         loops.sort(key=lambda l: l.roi_pct, reverse=True)
         return loops
@@ -496,4 +688,4 @@ class ArbitrageEngine:
         steps = self._simulate(loop.edges, qty)
         if not steps:
             return None
-        return self._make_plan(steps, "custom")
+        return self._make_plan(steps, "custom", loop.edges)
