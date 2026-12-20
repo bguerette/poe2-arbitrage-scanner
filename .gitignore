@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# App runtime data (settings, inventory, API cache, logs)
+data/
+
+# Build output
+build/
+dist/
+*.spec
+
+# User-taught icon templates (screenshot crops); keep the folder README
+templates/*
+!templates/README.txt
