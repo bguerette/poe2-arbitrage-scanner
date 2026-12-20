@@ -1,8 +1,11 @@
 name: Build release
 
+# Bump the number in VERSION and push to main to publish a new release.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths: [VERSION]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -10,12 +13,12 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
-    env:
-      TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TAG }}
+
+      - name: Read version
+        shell: bash
+        run: echo "TAG=v$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v5
         with:
@@ -62,4 +65,5 @@ jobs:
           "PoE2ArbitrageScanner-$env:TAG-source.zip"
           --title "PoE2 Arbitrage Scanner $env:TAG"
           --notes-file RELEASE_NOTES.md
+          --target $env:GITHUB_SHA
           --repo $env:GITHUB_REPOSITORY
